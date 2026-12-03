@@ -1,85 +1,27 @@
 """Windows system tray: pystray icon, launcher menu, and the card panel.
 
-Ported from smartbar/linux/tray.py (AppIndicator + Gtk.Menu). The menu here
-is still just the popover's launcher plus the actions -- Win32's classic
-Shell_NotifyIcon menu can carry labels/icons/checkmarks and nothing richer,
-same limitation dbusmenu has on Linux -- so the cards live in the popover
-window (smartbar/windows/popover_window.py) and the menu falls back to text
-rows if that window could not be built, exactly as on Linux.
+Everything the Linux tray shares (menu rows, panel clicks, switch/update)
+lives in smartbar.core.panel_tray, the state machine in
+smartbar.core.tray_controller. This class adds only the Win32 side: the
+pystray icon and its menu items, tkinter's thread hand-off and timers,
+balloon notifications, a console for `cswap tui`, and the Ctrl+Alt+A hotkey.
 
-The fetch/apply/alert/recapture/check-update state machine itself lives in
-smartbar.core.tray_controller (TrayController) rather than here -- see that
-module's own docstring for why. This class is TrayController's host: it
-owns pystray/tk objects (the icon, the menu, the popover) and implements the
-TrayHost contract (set_icon/set_title/rebuild_menu/call_on_ui_thread/
-schedule/notify/check_update_argv/the panel triad) as thin bindings onto
-pystray/tkinter, plus whatever stays genuinely Win32-shaped and therefore
-platform-specific: building the actual pystray.MenuItem objects, the
-signature-diffing reassignment dance, the popover window itself, and the
-optimistic-switch flip's own (deliberately partial -- see
-_flip_active_optimistically's own docstring) repaint.
+Two event loops, not one: pystray's Icon.run() runs on a background worker
+thread while tkinter's root.mainloop() owns the main thread and every tk
+widget. pystray dispatches menu-item callbacks on ITS thread, so anything
+they do to the popover or the icon goes through `call_on_ui_thread`
+(root.after_idle) — every such site is commented "thread -> UI handoff".
 
-Two event loops, not one. GTK gave the Linux tray a single main loop that
-owned the AppIndicator menu, the popover window and every timer. pystray's
-Icon.run() is only main-thread-mandatory on macOS (confirmed against the
-pystray FAQ), so on Windows the pattern is Icon.run() on a background
-"pystray worker" thread while a tkinter root.mainloop() owns the real main
-thread and every tk widget (Decision D1 in CONTRACT.md). That split adds a
-cross-thread boundary GTK never had: pystray dispatches its menu-item
-callbacks (_on_open, _on_switch, _on_refresh, _on_check_update, _on_update,
-_on_tui, _on_quit) on ITS OWN worker thread, not the tk thread, so any of
-them that touches self.popover or self.icon.menu/.icon/.title must marshal
-through `self.call_on_ui_thread(...)` (== root.after_idle), the exact
-analogue of GLib.idle_add. Every marshal site is commented "thread -> UI
-handoff" at its call.
+Dropped from the Linux design, with no Windows counterpart: the
+alternating icon file names (pystray repaints on `icon.icon = image`),
+middle-click-to-open (the Open row is pystray's default action instead),
+the swap-on-hide menu dance and the refresh when the native menu opens
+(pystray exposes no menu-show hook; a panel open still refreshes).
 
-Dropped, not ported (each is a Linux/AppIndicator-only workaround with no
-Windows analogue -- see CONTRACT.md decisions D4/D6/D7 and the tray study's
-findings 7-8): the alternating-icon-filename cache-bust dance (pystray's
-Windows backend repaints immediately on `icon.icon = image`, no name cache
-to defeat); middle-click-to-open (Win32 has a real primary-click default
-action, so `_on_open` is wired as pystray's `default=True` menu item
-instead, guarded by `Icon.HAS_DEFAULT_ACTION` -- confirmed against pystray
-0.19.5's own _base.py, where it is one of the four HAS_* class fields
-alongside HAS_MENU, HAS_MENU_RADIO and HAS_NOTIFICATION); libnotify/
-notify-send (replaced by `Icon.notify()`, whose Windows balloon-vs-toast
-rendering the API research could not confirm -- unverified-on-Windows);
-the pending-menu-swap-until-hidden dance (GTK-shell-specific; pystray's
-Menu is an immutable snapshot reassigned wholesale to `icon.menu`, so
-`rebuild_menu` just does that every time); and Linux's refresh-the-
-moment-the-menu-opens handler (linux/tray.py's _install_menu's
-`menu.connect('show',
-...)`, which starts a fetch if the data is >10s stale). pystray exposes no
-"menu is about to open" hook the way GTK's Gtk.Menu 'show' signal did --
-`_on_notify`'s right-click handling goes straight into `TrackPopupMenuEx`
-with no callout a caller can observe -- so there is nothing to attach the
-equivalent of that handler to for the native right-click menu. The one
-path this module CAN see land on its own thread, the popover's left-click
-open, keeps the same >10s-stale gate (`_on_open`, below); a right-click
-open of the plain menu (fallback path, or whenever the popover is
-unavailable) gets no such refresh and relies on the next regular `_tick`
-instead.
-
-Testing this module does not require a real Win32 tray, pycairo, or a
-display. Before importing it, a test registers fakes in sys.modules for
-"pystray", "tkinter", "PIL", "PIL.Image", "PIL.ImageTk" and "cairo" -- the
-last two because this module imports smartbar.paint.tray_icon (which
-imports cairo directly) and, once smartbar.windows.popover_window becomes
-importable, that module needs the same tkinter/PIL/cairo fakes described in
-its own docstring. A bare "can this import" smoke test only needs the first
-three; exercising _make_popover's success path needs all five plus a real
-(or faked) smartbar.windows.popover_window.Popover.
-
-Also owns the open-panel hotkey's Windows half: a dedicated ctypes +
-user32.RegisterHotKey thread with its own GetMessageW pump (see the module
-comment above HOTKEY_ID and _run_hotkey_loop's own docstring), started in
-main() alongside the pystray worker thread. A real Win32 message loop --
-neither this file's fakes nor ctypes.windll itself exist off win32 -- so
-`_run_hotkey_loop` cannot run in this suite at all; what IS pinned is the
-seam it delegates a WM_HOTKEY message to (`_on_hotkey_message`), same
-split as everywhere else genuinely unverifiable Win32 behaviour meets
-testable Python in this port. See
-docs/superpowers/specs/2026-08-16-open-panel-hotkey-design.md.
+Tests import this module with fakes registered for pystray, tkinter, PIL
+and cairo (see tests/support/stubs.py); the hotkey's message pump needs
+real ctypes.windll and cannot run off win32, so only its WM_HOTKEY seam
+(`_on_hotkey_message`) is tested.
 """
 from __future__ import annotations
 
@@ -90,26 +32,19 @@ import logging
 import os
 import shutil
 import subprocess
-import sys
 import threading
-import time
 
 import pystray
 import tkinter as tk
 from PIL import Image
 
 from smartbar import __version__, presence_client
-from smartbar.core import (model, paths, popover_layout, portable,
-                           presence)
-from smartbar.core import update as update_core
-from smartbar.core.tray_controller import TrayController
+from smartbar.core import paths, portable, presence
+from smartbar.core.panel_tray import SEPARATOR, PanelTray
 from smartbar.paint.tray_icon import render_pills
 
 CACHE_DIR = paths.cache_dir()
 LOG_FILE = os.path.join(CACHE_DIR, "tray.log")
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(
-    os.path.abspath(__file__))))
-LAUNCHER = os.path.join(REPO_ROOT, "bin", "ai-smartbar")
 # Shell_NotifyIcon's tooltip field is a WCHAR szTip[128] INCLUDING the
 # terminating NUL (confirmed against pystray 0.19.5's own ctypes struct,
 # _util/win32.py: `('szTip', wintypes.WCHAR * 128)`), so 128 chars of real
@@ -218,75 +153,30 @@ def _prime_dpi_awareness():
         log.exception("could not prime DPI awareness before Tk() existed")
 
 
-class Tray:
+class Tray(PanelTray):
+    popover_module = "smartbar.windows.popover_window"
+
     def __init__(self, root):
-        # 60s harvests cswap's poll plans the moment they come due (incl.
-        # the 60s urgent cadence near the limit); the store still paces the
-        # real network, so faster polling adds no API traffic.
         self.root = root
-        self.interval = TrayController.poll_interval_from_env()
-        self.controller = TrayController(self)
-        self.provider = ""   # panel tab; "" auto-resolves in the layout
-        self.confirm = ""    # card awaiting remove confirmation, or ""
         self._shutdown = False  # set once _quit has scheduled root.quit
         self._last_menu_signature = None  # last (text, enabled) rows sent to pystray
-        self.controller._pending_update()  # seeds update_pending/blocked
-        self.pinned = model.panel_pinned()
-        self.popover = self._make_popover()
+        self._init_shared()
         self.icon = pystray.Icon("ai-smartbar", title="AI smartbar",
                                  menu=self._build_menu())
         # Hollow "?" pills until the first fetch lands.
         self.set_icon([], bool(self.controller.update_pending))
-        if self.pinned and self.popover is not None:
-            # Up before the first fetch lands: the panel renders its own
-            # loading/error state and refreshes in place once data arrives.
-            # __init__ runs on the tk main thread (main() calls Tray(root)
-            # before the pystray worker thread starts), so no marshal here.
-            self.popover.show_panel()
-
-    def _make_popover(self):
-        """The card panel, or None if this session cannot host a window.
-
-        Never fatal: the menu keeps working as a plain-text fallback (see
-        _build_menu), which matters when pycairo, PIL's Tk support, or a
-        display of some kind is missing.
-        """
-        try:
-            from smartbar.windows.popover_window import Popover
-            return Popover(self._popover_layout, self._on_popover_action,
-                           pinned=self.pinned)
-        except Exception:
-            log.exception("popover unavailable; falling back to a text menu")
-            return None
-
-    def _popover_layout(self, hover=""):
-        """Fresh layout for the panel — same builder the macOS/Linux popovers
-        use, so the three platforms cannot drift apart in what a card says."""
-        c = self.controller
-        return popover_layout.build(
-            c.snapshot, version=__version__,
-            pending_version=c.update_pending,
-            blocked_reason=c.update_blocked,
-            fetched_at=c.snapshot.fetched_at if c.snapshot else "",
-            stale=bool(c.failures and c.snapshot),
-            error=c.last_error if c.snapshot is None else "",
-            hover=hover, provider=self.provider, confirm=self.confirm,
-            action_error=c.action_error, refreshing=c.refreshing,
-            stale_reason=c.last_error, system=c.system)
+        if self.pinned and self.has_panel:
+            # Up before the first fetch lands; __init__ runs on the tk
+            # thread (before the pystray worker starts), so no marshal.
+            self.show_panel()
 
     # --- TrayHost: thread -> UI handoff --------------------------------
 
     def call_on_ui_thread(self, callback, *args):
         """Marshal `callback(*args)` onto the tk main thread. thread -> UI handoff.
 
-        The literal analogue of GLib.idle_add: whatever calls this is NOT
-        allowed to touch self.popover or self.icon.icon/.menu/.title itself.
-        On Linux only the fetch/check daemon threads needed this (GTK's menu
-        callbacks already ran on the one true main loop). Here pystray's
-        worker thread ALSO dispatches every menu-item callback (_on_open,
-        _on_switch, _on_refresh, _on_check_update, _on_update, _on_tui,
-        _on_quit) off the tk thread (Decision D1), so this module routes any
-        of those that touch UI state through here too.
+        The analogue of GLib.idle_add — needed by the controller's worker
+        threads and by every pystray menu callback.
 
         Guarded by self._shutdown: TrayController's fetch/check/switch/
         remove worker threads are plain `daemon=True` threads with nothing
@@ -315,65 +205,12 @@ class Tray:
         self.root.after_idle(callback, *args)
 
     def schedule(self, seconds, callback, *args):
-        """Run callback(*args) on the tk thread after `seconds`. tkinter's
-        `root.after(ms, func, *args)` natively forwards args -- unlike
-        linux/tray.py's schedule, which has to wrap the call because
-        GLib.timeout_add_seconds only invokes its callback with no
-        arguments of its own."""
         self.root.after(int(seconds * 1000), callback, *args)
 
-    def _on_popover_action(self, name):
-        """Route a hit-tested click from the panel.
-
-        Fires from Popover's own Canvas <Button-1> binding, which only ever
-        runs on the tk main thread (tk delivers widget events on whichever
-        thread is running mainloop) — no marshal needed here, unlike the
-        pystray-dispatched handlers below.
-        """
-        if name == "quit":
-            self._quit()
-            return
-        if name == "refresh":
-            self.controller._start_fetch()
-        elif name == "update":
-            self._on_update()
-        elif name.startswith("tab:"):
-            self.provider = name.split(":", 1)[1]
-            self.confirm = ""
-        elif name.startswith("confirm-remove:"):
-            self.confirm = ""
-            self.controller.on_remove(name.split(":", 1)[1])
-        elif name == "cancel-remove":
-            self.confirm = ""
-        elif name.startswith("remove:"):
-            # First click of the two-step removal: arm the in-card confirm.
-            self.confirm = name.split(":", 1)[1]
-        elif name.startswith("confirm-kill:"):
-            self.confirm = ""
-            self.controller.on_kill(name.split(":", 1)[1])
-        elif name == "cancel-kill":
-            self.confirm = ""
-        elif name.startswith("kill:"):
-            # First click of the two-step kill: arm the in-row confirm.
-            self.confirm = name.split(":", 1)[1]
-        elif name.startswith("row:"):
-            pass   # hover container — a click on a process row does nothing
-        elif name.startswith("card:"):
-            pass   # hover container — a click on the card body does nothing
-        elif name.startswith("switch:"):
-            self._on_switch(int(name.split(":", 1)[1]))
-        elif name == "dismiss-error":
-            self.controller.action_error = ""
-        if self.popover is not None:
-            self.popover.refresh_layout()
-
     def _on_open(self):
-        """pystray's default-action callback (primary click / the launcher
-        menu row) — fires on the pystray worker thread, not the tk thread,
-        so touching the popover has to go through call_on_ui_thread. thread
-        -> UI handoff. New relative to Linux: _on_open there ran on GTK's
-        single main loop and could call popover.show_panel() directly.
-        """
+        """pystray's default action (primary click / the Open row) or the
+        hotkey — never on the tk thread, so the popover is reached through
+        call_on_ui_thread."""
         if self.popover is None:
             return
         self.confirm = ""   # a fresh open never starts mid-question
@@ -382,82 +219,31 @@ class Tray:
         # Escape nor FocusOut, and a second click on the icon is the one
         # dismissal that always works.
         self.call_on_ui_thread(self.popover.toggle)  # thread -> UI handoff
-        # Opening the panel is the user looking: refresh so what they read is
-        # current (cswap's store paces the real network traffic). Safe to
-        # call from any thread — see TrayController._start_fetch's own
-        # docstring.
-        if time.monotonic() - self.controller.last_fetch_at > 10:
-            self.controller._start_fetch()
+        self._refresh_if_stale()   # _start_fetch is safe from any thread
 
     def _build_menu(self):
-        """The tray menu is the panel's launcher plus the actions.
-
-        Shell_NotifyIcon's native popup menu can only carry labels/icons/
-        checkmarks, so the cards live in the popover window. When that
-        window could not be created the old text rows come back, so the
-        tray is still usable — the same fallback Linux's dbusmenu limit
-        forced (linux/tray.py's _build_menu docstring).
-        """
-        c = self.controller
-        rows = []
-        if self.popover is not None:
-            open_kwargs = {"default": True} if _SUPPORTS_DEFAULT else {}
-            rows.append(pystray.MenuItem("🔎 Open AI smartbar",
-                                         self._menu_open, **open_kwargs))
-        elif c.snapshot is None:
-            label = "Loading…" if c.failures == 0 else "cswap error — see tray.log"
-            rows.append(pystray.MenuItem(label, _noop, enabled=False))
-        else:
-            stale = "  (stale)" if c.failures else ""
-            for acct in c.snapshot.accounts:
-                label = model.menu_row(acct) + (stale if acct.active else "")
-                # A dead stored credential must not be switched to: it would
-                # restore a login Anthropic already rejected.
-                if acct.active or model.switch_blocked(acct):
-                    rows.append(pystray.MenuItem(label, _noop, enabled=False))
-                else:
-                    action = _account_switch_action(self, acct.number)
-                    rows.append(pystray.MenuItem(label, action))
-            if c.snapshot.openai:
-                # Read-only rows: no switcher exists for ChatGPT logins. Kept
-                # in step with linux/tray.py's fallback menu so the text menu
-                # is informationally equivalent across platforms.
-                rows.append(pystray.Menu.SEPARATOR)
-                rows.append(pystray.MenuItem("OpenAI", _noop, enabled=False))
-                for acct in c.snapshot.openai:
-                    rows.append(pystray.MenuItem(model.menu_row(acct),
-                                                 _noop, enabled=False))
-        rows.append(pystray.Menu.SEPARATOR)
-        if c.update_pending:
-            rows.append(pystray.MenuItem(f"⬆ Update to {c.update_pending}",
-                                         self._menu_update))
-        # "Refresh now" re-reads usage; this asks the REMOTE whether a new
-        # release exists, which otherwise only happened on the updater's own
-        # 6-hourly timer — so a device could sit up to 6h behind with no way
-        # to ask. Hidden when this device has opted out of updating, where a
-        # check button would promise something that cannot happen.
-        rows.append(pystray.MenuItem("⟳ Refresh now", self._menu_refresh))
-        if update_core.enabled():
-            check_label, clickable = c._check_row()
-            action = (_check_row_action(self._on_check_update) if clickable
-                      else _noop)
-            rows.append(pystray.MenuItem(check_label, action, enabled=clickable))
-        rows.append(pystray.MenuItem("⚙ Open cswap TUI", self._menu_tui))
-        rows.append(pystray.MenuItem("⏻ Quit", self._menu_quit))
-        return pystray.Menu(*rows)
+        """menu_rows() as a pystray.Menu. Every action fires on the pystray
+        worker thread; each one marshals wherever it touches the UI."""
+        items = []
+        for row in self.menu_rows():
+            if row is SEPARATOR:
+                items.append(pystray.Menu.SEPARATOR)
+            elif row.action is None:
+                items.append(pystray.MenuItem(row.label, _noop, enabled=False))
+            else:
+                extra = {"default": True} if row.primary and _SUPPORTS_DEFAULT else {}
+                items.append(pystray.MenuItem(row.label, _menu_action(row.action),
+                                              **extra))
+        return pystray.Menu(*items)
 
     # --- TrayHost: rebuild_menu -----------------------------------------
 
     def rebuild_menu(self):
-        """Reassign the whole menu — pystray has no "currently open, defer
-        the swap" signal the way GTK's Gtk.Menu show/hide did (Decision D7),
-        so unlike Linux's rebuild_menu/_install_menu split there is nothing
-        to hold back: every rebuild goes straight to `icon.menu`. Must only
-        run on the tk main thread (every caller already arranges that,
-        directly or via call_on_ui_thread).
+        """Reassign the whole menu: pystray has no "menu is open, defer the
+        swap" signal like GTK's show/hide. Tk thread only (every caller
+        arranges that, directly or via call_on_ui_thread).
 
-        CORRECTION to the D7 note above: "nothing to hold back" describes
-        the API, not the risk. Reassigning `icon.menu` runs pystray's
+        The risk that leaves: reassigning `icon.menu` runs pystray's
         `_update_menu()`, which calls `win32.DestroyMenu` on the previous
         HMENU synchronously on THIS (tk) thread with no lock. If the user
         has just right-clicked, pystray's own `_on_notify` is showing that
@@ -490,106 +276,10 @@ class Tray:
         self._last_menu_signature = signature
         self.icon.menu = menu
 
-    # -- pystray menu-item actions ------------------------------------
-    # Thin (icon, item) -> None wrappers so the actual handlers below can
-    # stay argument-free like their Linux (_item)-only counterparts. Every
-    # one of these fires on the pystray worker thread (Decision D1), same
-    # as Linux's GTK "activate" signal fired on the one true main loop —
-    # the difference is that here it is NOT the tk thread, so each handler
-    # marshals internally wherever it touches self.popover/self.icon.
-
-    def _menu_open(self, icon, item):
-        self._on_open()
-
-    def _menu_update(self, icon, item):
-        self._on_update()
-
-    def _menu_refresh(self, icon, item):
-        self._on_refresh()
-
-    def _menu_tui(self, icon, item):
-        self._on_tui()
-
-    def _menu_quit(self, icon, item):
-        self._on_quit()
-
-    # --- switch ------------------------------------------------------
-
-    def _on_switch(self, number):
-        """Reached from BOTH the tk thread (_on_popover_action, a card's
-        "Make Active" hit) and the pystray worker thread (a fallback-menu
-        account row, via _account_switch_action) -- unlike _on_remove,
-        which only ever fires from the tk thread. TrayController.on_switch
-        itself is safe to call from either: it only ever touches host state
-        through call_on_ui_thread (see that method's own docstring)."""
-        self.controller.on_switch(number, self._flip_active_optimistically)
-
-    def _flip_active_optimistically(self, number):
-        """ACTIVE flip supplied to TrayController.on_switch as the
-        flip_active callable -- always reached through call_on_ui_thread
-        (see that method's docstring), so this only ever runs on the tk
-        thread.
-
-        Unlike Linux's _flip_active_optimistically, the icon/title/menu are
-        deliberately NOT repainted here -- only the account list itself
-        moves, plus the panel if one is open. The icon lags one
-        set_icon/set_title/rebuild_menu cycle behind (i.e. until the forced
-        refetch TrayController.on_switch starts next actually lands),
-        exactly as before this extraction and the same as macOS today; see
-        the design's per_platform note on set_icon for why the two front-
-        ends were never required to repaint at the same point.
-
-        This callable is repaint-only. It used to bump `generation` under
-        the controller's private _generation_lock, which was correct here
-        but wrong on Linux, where the same step was a bare `+=` -- three
-        hosts, three different treatments of one controller invariant.
-        TrayController.on_switch now owns that bump for every host, so no
-        front-end reaches into the controller's lock at all.
-        """
-        c = self.controller
-        if c.snapshot is None:
-            return
-        for acct in c.snapshot.accounts:
-            acct.active = acct.number == number
-        if self.popover is not None:
-            self.popover.refresh_layout()
-
-    # --- update apply / check row --------------------------------------
-
-    def _on_update(self):
-        """Apply the waiting release. Detached on purpose: the updater
-        restarts this very tray, so it must not be our child."""
-        try:
-            portable.spawn_detached([sys.executable, LAUNCHER, "--update"],
-                                    stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL)
-        except OSError:
-            log.exception("could not start the updater")
-
-    def _on_check_update(self):
-        """Fires on the pystray worker thread (via _check_row_action's
-        wrapper in _build_menu, or _menu_open-style dispatch); the rebuild
-        this triggers is marshaled by TrayController itself through
-        call_on_ui_thread, so nothing further is needed here."""
-        self.controller._on_check_update()
-
-    # --- TrayHost: the manual check's subprocess ------------------------
-
-    def check_update_argv(self):
-        """`sys.executable` prefixes LAUNCHER because Windows has no
-        shebang-based execution the way POSIX does (presence_client.py
-        already does the same for its own beat()/leave() subprocess
-        calls)."""
-        return [sys.executable, LAUNCHER, "--check-update", "--json"]
-
-    def _on_refresh(self):
-        self.controller._start_fetch()
-
     def _on_tui(self):
         """Open a console running the cswap TUI.
 
-        Linux shells out to whatever `x-terminal-emulator` is registered;
-        Windows has no such alias, so `cmd /c start "" cswap tui` asks the
+        Windows has no x-terminal-emulator, so `cmd /c start "" cswap tui` asks the
         shell to open a brand-new console window itself — the empty ""
         is `start`'s own window-title argument, required whenever the
         command that follows takes arguments of its own (otherwise `start`
@@ -633,11 +323,9 @@ class Tray:
     # --- TrayHost: notification ------------------------------------------
 
     def notify(self, alert, urgency="critical"):
-        """Uses pystray's Icon.notify() (Decision D6) rather than a hand-
-        rolled Win32 toast/balloon: it is the one notification path needing
-        zero new Windows-specific code. Unverified-on-Windows: whether this
-        renders as a legacy balloon or a modern action-center toast — the
-        API research could not confirm either way. The length limits ARE
+        """pystray's Icon.notify() rather than a hand-rolled Win32 toast:
+        no new Windows-specific code. Whether it renders as a balloon or an
+        action-center toast is unverified on real hardware. The length limits ARE
         known (confirmed against pystray 0.19.5's ctypes struct): body and
         title are truncated to MAX_NOTIFY_BODY_LEN/MAX_NOTIFY_TITLE_LEN so
         an over-long alert degrades to a clipped notification instead of
@@ -656,12 +344,8 @@ class Tray:
     # --- TrayHost: icon / title -------------------------------------------
 
     def set_icon(self, states, update_pending):
-        """Render straight into an in-memory PIL.Image — no alternating-
-        filename cache-bust dance (linux/tray.py's set_icon): pystray's
-        Windows backend repaints immediately on `icon.icon = image`, with
-        no icon-name cache to defeat (see the tray study's finding 7). The
-        BytesIO buffer never touches disk.
-        """
+        """Render straight into an in-memory PIL.Image: pystray repaints on
+        `icon.icon = image`, so nothing touches disk."""
         buf = io.BytesIO()
         render_pills(states, buf, update_pending=update_pending,
                      scale=TRAY_ICON_SCALE)
@@ -713,9 +397,6 @@ class Tray:
         self.call_on_ui_thread(self.root.quit)  # thread -> UI handoff
         self._shutdown = True
 
-    def _on_quit(self):
-        self._quit()
-
     def _tick(self):
         """Recurring usage poll. tkinter's `after` has no GLib-style "return
         True to repeat", so each firing re-arms its own next one — always
@@ -747,24 +428,6 @@ class Tray:
     # None, which is exactly what hides the tab in popover_layout — the
     # decision lives in this host, not in the platform-agnostic controller.
 
-    # --- TrayHost: the optional panel triad -------------------------------
-
-    @property
-    def has_panel(self):
-        return self.popover is not None
-
-    def show_panel(self):
-        self.popover.show_panel()
-
-    def hide_panel(self):
-        self.popover.hide_panel()
-
-    def panel_visible(self):
-        return self.popover.get_visible()
-
-    def refresh_panel(self):
-        self.popover.refresh_layout()
-
 
 def _noop(icon, item):
     """Placeholder action for a disabled/informational menu row.
@@ -777,24 +440,8 @@ def _noop(icon, item):
     return None
 
 
-def _account_switch_action(tray, number):
-    """A fresh (icon, item) -> None closure bound to one account number.
-
-    A `lambda icon, item: tray._on_switch(number)` built inside _build_menu's
-    per-account loop would all close over the SAME `number` cell and fire
-    with whatever `number` happened to equal after the loop finished — the
-    classic late-binding bug. Returning a fresh closure from a function call
-    gives each row its own `number` parameter instead.
-    """
-    def action(icon, item):
-        tray._on_switch(number)
-    return action
-
-
-def _check_row_action(callback):
-    """Adapts a Tray method (Linux-style, no args) to pystray's (icon, item)
-    action signature — `callback` is `self._on_check_update` from
-    `_build_menu`, and this is the only place that needs the adaptation."""
+def _menu_action(callback):
+    """Adapt a no-argument action to pystray's (icon, item) signature."""
     def action(icon, item):
         callback()
     return action
@@ -827,13 +474,8 @@ def _on_hotkey_message(tray):
     tests/test_windows_tray.py's own docstring on what this module's tests
     can and cannot reach).
 
-    Calls tray._on_open() directly rather than routing through
-    call_on_ui_thread: _on_open is already the exact same open action
-    _menu_open reaches from the pystray worker thread (a THIRD non-tk
-    thread of its own, per Decision D1), and it already marshals its own
-    popover touch internally (see its own docstring) -- reusing it here
-    is "the same marshaling mechanism this file already uses", not a new
-    one, per the design doc's own requirement.
+    Calls tray._on_open() directly: it is the same action the Open row
+    reaches from the pystray thread, and it marshals its own popover touch.
     """
     tray._on_open()
 
@@ -874,27 +516,7 @@ def _run_hotkey_loop(tray):
 
 def main():
     os.makedirs(CACHE_DIR, exist_ok=True)
-    try:
-        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > 200_000:
-            os.remove(LOG_FILE)
-    except OSError:
-        # Ported verbatim from the POSIX side, where an open-file remove
-        # just unlinks the name and keeps working. Windows is not
-        # unlink-on-open: if anything else still has LOG_FILE open (e.g. a
-        # second tray instance) os.remove raises PermissionError here, and
-        # silently passing meant the 200 KB cap would stop applying with no
-        # trace anywhere. logging isn't configured yet at this point in
-        # main(), but the module logger still has Python's own lastResort
-        # stderr fallback, so this is strictly better than the bare `pass`
-        # it replaces even before basicConfig runs below.
-        log.exception("could not rotate %s", LOG_FILE)
-    # encoding pinned: the log used to open with the ANSI code page, and a
-    # record carrying "✗"/"→" or a non-Latin address raised inside the
-    # FileHandler — silently, because handleError writes to a stderr
-    # pythonw does not have — so the one diagnostic line never landed.
-    logging.basicConfig(filename=LOG_FILE, level=logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s",
-                        encoding="utf-8")
+    portable.setup_log(LOG_FILE)
     log.info("ai-smartbar %s starting (interval %ss)", __version__,
              os.environ.get("SMARTBAR_INTERVAL", "60"))
     # Under pythonw sys.stderr is None: Tk.report_callback_exception and
@@ -916,10 +538,9 @@ def main():
     root.after(tray.interval * 1000, tray._tick)
     if presence.enabled():
         root.after(int(presence.interval()) * 1000, tray._presence_tick)
-    # (no sysmon tick on Windows — see the note above Tray's panel triad)
-    # Decision D1: pystray's Icon.run() is only main-thread-mandatory on
-    # macOS (confirmed against the pystray FAQ), so on Windows it runs on
-    # its own worker thread while root.mainloop() owns the real main
+    # (no sysmon tick on Windows — see the note at the end of Tray)
+    # pystray's Icon.run() is only main-thread-mandatory on macOS, so here
+    # it runs on its own worker thread while root.mainloop() owns the main
     # thread and every tk widget.
     threading.Thread(target=_run_icon, args=(tray,), daemon=True).start()
     # See the module comment above HOTKEY_ID for why this needs a THIRD

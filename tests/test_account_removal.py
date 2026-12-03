@@ -158,9 +158,12 @@ class TestRemovalParity(unittest.TestCase):
         self.assertIn("--remove-account", self.all_swift)
 
     def test_both_python_trays_route_the_confirm_action(self):
+        # One router for both: core/panel_tray.py, which each tray subclasses.
+        shared = (REPO / "smartbar/core/panel_tray.py").read_text(encoding="utf-8")
+        self.assertIn("confirm-remove", shared)
         for path in ("smartbar/linux/tray.py", "smartbar/windows/tray.py"):
             text = (REPO / path).read_text(encoding="utf-8")
-            self.assertIn("confirm-remove", text, path)
+            self.assertIn("class Tray(PanelTray)", text, path)
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -544,10 +544,13 @@ class TestOpenAIParity(unittest.TestCase):
         was missing from the older two-UI form of this test."""
         ctrl = REPO / "smartbar/core/tray_controller.py"
         self.assertIn("codex.accounts", ctrl.read_text(encoding="utf-8"))
-        for path in ("smartbar/macos/menubar.py", "smartbar/linux/tray.py",
-                     "smartbar/windows/tray.py"):
+        # Linux and Windows reach the controller through core/panel_tray.py.
+        for path in ("smartbar/macos/menubar.py", "smartbar/core/panel_tray.py"):
             self.assertIn("TrayController", (REPO / path).read_text(encoding="utf-8"),
                           path)
+        for path in ("smartbar/linux/tray.py", "smartbar/windows/tray.py"):
+            self.assertIn("class Tray(PanelTray)",
+                          (REPO / path).read_text(encoding="utf-8"), path)
 
 
 if __name__ == "__main__":  # pragma: no cover

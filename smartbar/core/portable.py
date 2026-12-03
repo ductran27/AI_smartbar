@@ -190,11 +190,14 @@ def write_json_atomic(path: str, data, **dump_kwargs) -> None:
 def setup_log(path: str, max_bytes: int = 200_000) -> None:
     """Send INFO+ logging to `path`. Past `max_bytes` the file moves aside to
     `<path>.old` (one generation kept) — a runner started every few minutes
-    must not grow its log for ever."""
+    must not grow its log for ever. UTF-8, not the locale's code page: on
+    Windows a record carrying "✗" or a non-Latin address otherwise fails
+    inside the handler, silently under pythonw."""
     try:
         if os.path.getsize(path) > max_bytes:
             os.replace(path, path + ".old")
     except OSError:
         pass
     logging.basicConfig(filename=path, level=logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s")
+                        format="%(asctime)s %(levelname)s %(message)s",
+                        encoding="utf-8")

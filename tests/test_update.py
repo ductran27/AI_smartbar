@@ -514,7 +514,8 @@ SWIFT_POPOVER = os.path.join(REPO, "macos-swift", "Sources", "AISmartbar",
 SWIFT_BUILD = os.path.join(REPO, "macos-swift", "Sources", "AISmartbar",
                            "BuildInfo.swift")
 INSTALLER = os.path.join(REPO, "install", "macos-swift.sh")
-TRAY = os.path.join(REPO, "smartbar", "linux", "tray.py")
+# The Linux and Windows trays share their menu and check command here.
+TRAY = os.path.join(REPO, "smartbar", "core", "panel_tray.py")
 
 
 class TestBothUIsShareOneAnswer(unittest.TestCase):
@@ -873,16 +874,15 @@ class TestTheOfferNamesAControlThatExists(unittest.TestCase):
     """check_outcome tells the user to pick "Update to X". Pin that all five
     surfaces really draw that label.
 
-    The wording lives in one place precisely so it can be trusted by four
-    front-ends at once — which only holds while they all still render it. The
+    The wording lives in one place precisely so it can be trusted by every
+    front-end at once — which only holds while they all still render it. The
     previous text named the tray menu, was true for three of them, and was a
     dead end on the fourth for as long as the Swift app has existed.
     """
 
     SURFACES = (
         os.path.join(REPO, "smartbar", "macos", "menubar.py"),
-        os.path.join(REPO, "smartbar", "linux", "tray.py"),
-        os.path.join(REPO, "smartbar", "windows", "tray.py"),
+        os.path.join(REPO, "smartbar", "core", "panel_tray.py"),  # Linux + Windows
         os.path.join(REPO, "smartbar", "core", "popover_layout.py"),
         SWIFT_POPOVER,
     )

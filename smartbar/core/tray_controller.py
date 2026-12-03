@@ -582,9 +582,8 @@ class TrayController:
 
     def _check_row(self):
         """(label, clickable) for the manual update-check row. Two-tuple,
-        not three: every host already knows its own idle-state callback is
-        `self._on_check_update` (or a thin per-toolkit wrapper around it),
-        so the only fact this needs to hand over is whether the row should
+        not three: every host already knows its idle-state callback is
+        `_on_check_update`, so the only fact this needs to hand over is whether the row should
         be wired up at all — the same shape macOS's rumps row already
         used, generalized to all three."""
         if self.checking:

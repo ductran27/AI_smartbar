@@ -121,7 +121,7 @@ pystray + tkinter`).
   transparency via `wm_attributes("-transparentcolor", ...)`. **Checklist
   item to add once you've seen it live:** does square actually look wrong
   enough on real hardware to justify implementing that fallback?
-- **The `_to_main` shutdown race.** `smartbar/windows/tray.py:248-284`
+- **The shutdown race.** `Tray.call_on_ui_thread` in `smartbar/windows/tray.py`
   guards cross-thread UI callbacks with a `self._shutdown` flag so a
   daemon thread's late callback doesn't hit a torn-down Tk root — but the
   guard is check-then-act: a daemon can read the flag as `False`, get
@@ -132,8 +132,8 @@ pystray + tkinter`).
   a traceback in the console (see [above](#before-you-start-get-a-console))
   mentioning `after_idle` or `WaitForMainloop` right around Quit, especially
   if you quit while a `--check-update` subprocess is still in flight.
-- **The `icon.menu` / `DestroyMenu` race.** `smartbar/windows/tray.py:370-410`
-  reassigns the whole pystray menu on every refresh that has new content
+- **The `icon.menu` / `DestroyMenu` race.** `Tray.rebuild_menu` in
+  `smartbar/windows/tray.py` reassigns the whole pystray menu on every refresh that has new content
   (an account switch, a manual check finishing, a new update becoming
   available). Reassignment runs `DestroyMenu` on the previous menu handle
   synchronously with no lock; if the user has *just* right-clicked and

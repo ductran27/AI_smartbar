@@ -42,16 +42,14 @@ What is pinned here, and why:
      out from under an open one closes it on some shells, so a mapped menu
      must hold the rebuild in self.pending_menu instead of installing it,
      and the 'hide' signal is what installs it afterwards.
-  7. The optimistic ACTIVE flip's repaint (_flip_active_optimistically):
-     genuinely host-bound per the design's own divergence note (Linux
-     applies it synchronously; only the flip's platform-specific side --
-     moving account.active, then repainting through set_icon/set_title/
-     rebuild_menu/panel-refresh -- lives here; WHEN it runs is
-     TrayController.on_switch's job, pinned in test_tray_controller.py).
+  7. The optimistic ACTIVE flip's repaint (_flip_active_optimistically,
+     shared in core/panel_tray.py): moving account.active, then repainting
+     through set_icon/set_title/rebuild_menu/panel-refresh; WHEN it runs is
+     TrayController.on_switch's job, pinned in test_tray_controller.py.
   8. The dispatch table in _on_popover_action and the thin delegating
-     call sites (_on_switch, _on_check_update, _on_refresh, _quit) reach
-     the right controller call with the right arguments -- the decision
-     logic behind each call is the controller's, pinned there instead.
+     call sites (_on_switch, _quit) reach the right controller call with
+     the right arguments -- the decision logic behind each call is the
+     controller's, pinned there instead.
   9. Per-hit tooltips (FINDING 8). The panel is one DrawingArea, so GTK
      has no widget tree to hang a tooltip on: set_has_tooltip(True) plus a
      query-tooltip handler that hit-tests the pointer itself is the only
@@ -90,7 +88,7 @@ import types
 import unittest
 from unittest import mock
 
-from smartbar.core import model
+from smartbar.core import model, panel_tray
 from smartbar.core import popover_layout as layout
 from tests.support import stubs
 
@@ -187,7 +185,7 @@ def _bare_tray(mod, snapshot=None):
     its host (the controller itself is toolkit-free, so building one costs
     nothing here), mirroring how Tray.__init__ wires the two together."""
     tray = mod.Tray.__new__(mod.Tray)
-    tray.controller = mod.TrayController(tray)
+    tray.controller = panel_tray.TrayController(tray)
     tray.controller.snapshot = snapshot
     tray.provider = ""
     tray.confirm = ""
@@ -221,7 +219,7 @@ class TestPopoverLayoutWiring(GuiStubbedTestCase):
         tray.controller.action_error = "Switch failed: boom"
         tray.controller.refreshing = True
         tray.controller.last_error = "connection reset"
-        with mock.patch.object(mod.popover_layout, "build") as build:
+        with mock.patch.object(panel_tray.popover_layout, "build") as build:
             mod.Tray._popover_layout(tray, hover="refresh")
         _args, kwargs = build.call_args
         self.assertEqual(kwargs["action_error"], "Switch failed: boom")
@@ -235,7 +233,7 @@ class TestPopoverLayoutWiring(GuiStubbedTestCase):
         mod = _reimport("smartbar.linux.tray")
         tray = _bare_tray(mod)
         tray.controller.last_error = ""
-        with mock.patch.object(mod.popover_layout, "build") as build:
+        with mock.patch.object(panel_tray.popover_layout, "build") as build:
             mod.Tray._popover_layout(tray)
         self.assertEqual(build.call_args.kwargs["stale_reason"], "")
 
@@ -272,7 +270,7 @@ class TestTabActionUpdatesProviderAndLayout(GuiStubbedTestCase):
 
         # The next layout build must carry the provider just set above --
         # this is what actually makes the click switch panel tabs.
-        with mock.patch.object(mod.popover_layout, "build") as fake_build:
+        with mock.patch.object(panel_tray.popover_layout, "build") as fake_build:
             mod.Tray._popover_layout(tray, hover="quit")
         _args, kwargs = fake_build.call_args
         self.assertEqual(kwargs.get("provider"), "openai")
@@ -467,7 +465,8 @@ class TestCheckUpdateArgv(GuiStubbedTestCase):
         mod = _reimport("smartbar.linux.tray")
         tray = _bare_tray(mod)
         self.assertEqual(mod.Tray.check_update_argv(tray),
-                         [mod.LAUNCHER, "--check-update", "--json"])
+                         [panel_tray.sys.executable, panel_tray.LAUNCHER,
+                          "--check-update", "--json"])
 
 
 class TestPanelTriadDelegatesToPopover(GuiStubbedTestCase):
@@ -554,23 +553,9 @@ class TestControllerDelegation(GuiStubbedTestCase):
         mod = _reimport("smartbar.linux.tray")
         tray = _bare_tray(mod)
         tray.controller = mock.MagicMock(name="controller")
-        mod.Tray._on_switch(tray, None, 3)
+        mod.Tray._on_switch(tray, 3)
         tray.controller.on_switch.assert_called_once_with(
             3, tray._flip_active_optimistically)
-
-    def test_on_check_update_delegates(self):
-        mod = _reimport("smartbar.linux.tray")
-        tray = _bare_tray(mod)
-        tray.controller = mock.MagicMock(name="controller")
-        mod.Tray._on_check_update(tray, None)
-        tray.controller._on_check_update.assert_called_once_with()
-
-    def test_on_refresh_delegates(self):
-        mod = _reimport("smartbar.linux.tray")
-        tray = _bare_tray(mod)
-        tray.controller = mock.MagicMock(name="controller")
-        mod.Tray._on_refresh(tray, None)
-        tray.controller._start_fetch.assert_called_once_with()
 
     def test_refresh_popover_action_delegates(self):
         mod = _reimport("smartbar.linux.tray")
@@ -593,7 +578,7 @@ class TestControllerDelegation(GuiStubbedTestCase):
         tray = _bare_tray(mod)
         with mock.patch.object(tray, "_on_switch") as on_switch:
             mod.Tray._on_popover_action(tray, "switch:2")
-        on_switch.assert_called_once_with(None, 2)
+        on_switch.assert_called_once_with(2)
 
     def test_kill_hit_arms_the_in_row_confirm(self):
         mod = _reimport("smartbar.linux.tray")
@@ -622,7 +607,7 @@ class TestControllerDelegation(GuiStubbedTestCase):
         tray = _bare_tray(mod)
         tray.controller.system = {"leftovers": {"rows": []},
                                   "busy": {"rows": []}}
-        with mock.patch.object(mod.popover_layout, "build") as build:
+        with mock.patch.object(panel_tray.popover_layout, "build") as build:
             mod.Tray._popover_layout(tray)
         self.assertIs(build.call_args.kwargs["system"], tray.controller.system)
 
@@ -666,7 +651,7 @@ class TestOpenPanelSignal(GuiStubbedTestCase):
         tray = _bare_tray(mod)
         with mock.patch.object(tray, "_on_open") as on_open:
             result = mod.Tray._on_open_panel_signal(tray)
-        on_open.assert_called_once_with(None)
+        on_open.assert_called_once_with()
         self.assertTrue(result, "returning a falsy value tells GLib to "
                         "stop watching for SIGUSR1 after the first one")
 

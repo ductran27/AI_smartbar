@@ -7,17 +7,11 @@ dbusmenu and can carry nothing but labels, icons and checkmarks — never the
 cards and filled bars. If the window cannot be created the menu falls back to
 the old text rows so the tray still works.
 
-The fetch/apply/alert/recapture/check-update state machine itself lives in
-smartbar.core.tray_controller (TrayController) rather than here — see that
-module's own docstring for why. This class is TrayController's host: it owns
-GTK objects (the indicator, the menu, the popover) and implements the
-TrayHost contract (set_icon/set_title/rebuild_menu/call_on_ui_thread/
-schedule/notify/check_update_argv/the panel triad) as thin bindings onto
-AppIndicator/GLib/libnotify, plus whatever stays genuinely GTK-shaped and
-therefore platform-specific: building the actual Gtk.MenuItem objects, the
-pending-menu-until-hide swap dance, the popover window itself, and the
-optimistic-switch flip's own repaint (supplied to TrayController.on_switch
-as a callable).
+The state machine lives in smartbar.core.tray_controller and everything the
+Windows tray shares (menu rows, panel clicks, switch/update) in
+smartbar.core.panel_tray. This class adds only the GTK side: the indicator
+and its icon, Gtk.MenuItem objects and the swap-on-hide dance, libnotify, the
+terminal for `cswap tui`, and GLib's thread hand-off and timers.
 
 Also owns the open-panel hotkey's Linux half: no cross-desktop system-wide
 hotkey API exists here without a new dependency this repo doesn't carry, so
@@ -61,24 +55,18 @@ gi.require_version("AyatanaAppIndicator3", "0.1")
 import logging
 import signal
 import subprocess
-import time
 
 from gi.repository import AyatanaAppIndicator3 as AppIndicator
 from gi.repository import GLib, Gtk
 
 from smartbar import __version__, presence_client
-from smartbar.core import (cswap, model, paths, popover_layout, portable,
-                           presence, sysmon)
-from smartbar.core import update as update_core
-from smartbar.core.tray_controller import TrayController
+from smartbar.core import cswap, paths, portable, presence, sysmon
+from smartbar.core.panel_tray import SEPARATOR, PanelTray
 from smartbar.paint.tray_icon import render_pills
 
 CACHE_DIR = paths.cache_dir()
 ICON_DIR = os.path.join(CACHE_DIR, "icons")
 LOG_FILE = os.path.join(CACHE_DIR, "tray.log")
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(
-    os.path.abspath(__file__))))
-LAUNCHER = os.path.join(REPO_ROOT, "bin", "ai-smartbar")
 # See paths.tray_pid_file()'s own docstring for why this lives under
 # CACHE_DIR and what reads it (bin/ai-smartbar's --open-panel, the CLI half
 # of the open-panel hotkey feature — GNOME/KDE/etc. have no portable
@@ -113,24 +101,17 @@ def _remove_pid_file():
         pass
 
 
-class Tray:
+class Tray(PanelTray):
+    popover_module = "smartbar.linux.popover_window"
+
     def __init__(self):
         os.makedirs(ICON_DIR, exist_ok=True)
-        # 60s harvests cswap's poll plans the moment they come due (incl.
-        # the 60s urgent cadence near the limit); the store still paces the
-        # real network, so faster polling adds no API traffic.
-        self.interval = TrayController.poll_interval_from_env()
-        self.controller = TrayController(self)
-        self.provider = ""   # panel tab; "" auto-resolves in the layout
-        self.confirm = ""    # card awaiting remove confirmation, or ""
         self.flip = False
         self.icon_key = None   # (states, update_pending) last painted
         self.menu = None
         self.pending_menu = None  # rebuilt while open; swapped in on hide
         self.open_item = None
-        self.controller._pending_update()  # seeds update_pending/blocked
-        self.pinned = model.panel_pinned()
-        self.popover = self._make_popover()
+        self._init_shared()
         self.indicator = AppIndicator.Indicator.new(
             "ai-smartbar", "dialog-information",
             AppIndicator.IndicatorCategory.APPLICATION_STATUS)
@@ -145,82 +126,13 @@ class Tray:
             # loading/error state and refreshes in place once data arrives.
             self.show_panel()
 
-    def _make_popover(self):
-        """The card panel, or None if this session cannot host a window.
-
-        Never fatal: the menu keeps working as a plain-text fallback (see
-        _build_menu), which matters on a headless or misconfigured session.
-        """
-        try:
-            from smartbar.linux.popover_window import Popover
-            return Popover(self._popover_layout, self._on_popover_action,
-                           pinned=self.pinned)
-        except Exception:
-            log.exception("popover unavailable; falling back to a text menu")
-            return None
-
-    def _popover_layout(self, hover=""):
-        """Fresh layout for the panel — same builder the macOS popover mirrors."""
-        c = self.controller
-        return popover_layout.build(
-            c.snapshot, version=__version__,
-            pending_version=c.update_pending,
-            blocked_reason=c.update_blocked,
-            fetched_at=c.snapshot.fetched_at if c.snapshot else "",
-            stale=bool(c.failures and c.snapshot),
-            error=c.last_error if c.snapshot is None else "",
-            hover=hover, provider=self.provider, confirm=self.confirm,
-            action_error=c.action_error, refreshing=c.refreshing,
-            stale_reason=c.last_error, system=c.system)
-
-    def _on_popover_action(self, name):
-        """Route a hit-tested click from the panel."""
-        if name == "quit":
-            self._quit()
-            return
-        if name == "refresh":
-            self._on_refresh(None)
-        elif name == "update":
-            self._on_update(None)
-        elif name == "dismiss-error":
-            self.controller.action_error = ""
-        elif name.startswith("tab:"):
-            self.provider = name.split(":", 1)[1]
-            self.confirm = ""
-        elif name.startswith("confirm-remove:"):
-            self.confirm = ""
-            self.controller.on_remove(name.split(":", 1)[1])
-        elif name == "cancel-remove":
-            self.confirm = ""
-        elif name.startswith("remove:"):
-            # First click of the two-step removal: arm the in-card confirm.
-            self.confirm = name.split(":", 1)[1]
-        elif name.startswith("confirm-kill:"):
-            self.confirm = ""
-            self.controller.on_kill(name.split(":", 1)[1])
-        elif name == "cancel-kill":
-            self.confirm = ""
-        elif name.startswith("kill:"):
-            # First click of the two-step kill: arm the in-row confirm.
-            self.confirm = name.split(":", 1)[1]
-        elif name.startswith("row:"):
-            pass   # hover container — a click on a process row does nothing
-        elif name.startswith("card:"):
-            pass   # hover container — a click on the card body does nothing
-        elif name.startswith("switch:"):
-            self._on_switch(None, int(name.split(":", 1)[1]))
-        if self.popover is not None:
-            self.popover.refresh_layout()
-
-    def _on_open(self, _item):
+    def _on_open(self):
+        """Menu row, middle-click or hotkey — all on the GTK loop."""
         if self.popover is None:
             return
         self.confirm = ""   # a fresh open never starts mid-question
         self.popover.show_panel()
-        # Opening the panel is the user looking: refresh so what they read is
-        # current (cswap's store paces the real network traffic).
-        if time.monotonic() - self.controller.last_fetch_at > 10:
-            self.controller._start_fetch()
+        self._refresh_if_stale()
 
     def _on_open_panel_signal(self):
         """GLib.unix_signal_add callback for SIGUSR1 — the open-panel
@@ -236,7 +148,7 @@ class Tray:
         then silently stop working for the rest of the process's life.
         """
         log.info("SIGUSR1 received: showing the panel")
-        self._on_open(None)
+        self._on_open()
         return True
 
     def _init_notify(self):
@@ -306,69 +218,20 @@ class Tray:
     # --- menu construction (platform-specific: Gtk.Menu/Gtk.MenuItem) -----
 
     def _build_menu(self):
-        """The tray menu is the panel's launcher plus the actions.
-
-        dbusmenu can only carry labels/icons/checkmarks, so the cards live in
-        the popover window. When that window could not be created the old
-        text rows come back, so the tray is still usable.
-        """
-        c = self.controller
+        """menu_rows() as a Gtk.Menu (dbusmenu: labels only)."""
         menu = Gtk.Menu()
         self.open_item = None
-        if self.popover is not None:
-            item = Gtk.MenuItem(label="🔎 Open AI smartbar")
-            item.connect("activate", self._on_open)
-            menu.append(item)
-            self.open_item = item
-        elif c.snapshot is None:
-            label = "Loading…" if c.failures == 0 else "cswap error — see tray.log"
-            item = Gtk.MenuItem(label=label)
-            item.set_sensitive(False)
-            menu.append(item)
-        else:
-            stale = "  (stale)" if c.failures else ""
-            for acct in c.snapshot.accounts:
-                item = Gtk.MenuItem(label=model.menu_row(acct)
-                                    + (stale if acct.active else ""))
-                if acct.active or model.switch_blocked(acct):
-                    # A dead stored credential must not be switched to: it
-                    # would restore a login Anthropic already rejected.
-                    item.set_sensitive(False)
-                else:
-                    item.connect("activate", self._on_switch, acct.number)
-                menu.append(item)
-            if c.snapshot.openai:
-                # Read-only rows: no switcher exists for ChatGPT logins.
+        for row in self.menu_rows():
+            if row is SEPARATOR:
                 menu.append(Gtk.SeparatorMenuItem())
-                header = Gtk.MenuItem(label="OpenAI")
-                header.set_sensitive(False)
-                menu.append(header)
-                for acct in c.snapshot.openai:
-                    item = Gtk.MenuItem(label=model.menu_row(acct))
-                    item.set_sensitive(False)
-                    menu.append(item)
-        menu.append(Gtk.SeparatorMenuItem())
-        if c.update_pending:
-            item = Gtk.MenuItem(label=f"⬆ Update to {c.update_pending}")
-            item.connect("activate", self._on_update)
-            menu.append(item)
-        # "Refresh now" re-reads usage; this asks the REMOTE whether a new
-        # release exists, which otherwise only happened on the updater's own
-        # 6-hourly timer — so a device could sit up to 6h behind with no way
-        # to ask. Hidden when this device has opted out of updating, where a
-        # check button would promise something that cannot happen.
-        rows = [("⟳ Refresh now", self._on_refresh, True)]
-        if update_core.enabled():
-            label, clickable = c._check_row()
-            rows.append((label, self._on_check_update, clickable))
-        rows += [("⚙ Open cswap TUI", self._on_tui, True),
-                 ("⏻ Quit", self._on_quit, True)]
-        for label, callback, clickable in rows:
-            item = Gtk.MenuItem(label=label)
-            if clickable:
-                item.connect("activate", callback)
-            else:
+                continue
+            item = Gtk.MenuItem(label=row.label)
+            if row.action is None:
                 item.set_sensitive(False)
+            else:
+                item.connect("activate", lambda _item, act=row.action: act())
+            if row.primary:
+                self.open_item = item
             menu.append(item)
         menu.connect("show", self._on_menu_show)
         menu.connect("hide", self._on_menu_hide)
@@ -415,70 +278,13 @@ class Tray:
             self._install_menu(new_menu)
 
     def _on_menu_show(self, _menu):
-        # An opening menu is the user looking: refresh so what they read is
-        # current (cswap's store paces the real network traffic).
-        if time.monotonic() - self.controller.last_fetch_at > 10:
-            self.controller._start_fetch()
+        self._refresh_if_stale()
 
     def _on_menu_hide(self, _menu):
         if self.pending_menu is not None:
             self._install_menu(self.pending_menu)
 
-    # --- switch --------------------------------------------------------------
-
-    def _on_switch(self, _item, number):
-        self.controller.on_switch(number, self._flip_active_optimistically)
-
-    def _flip_active_optimistically(self, number):
-        """ACTIVE chip/icon/title move now, matching UsageStore.switchTo's
-        optimistic-flip block. The generation bump that makes
-        _apply_snapshot/_apply_error drop any pre-switch fetch landing after
-        this guess is NOT done here: TrayController.on_switch does it under
-        its own lock before this callable is ever marshalled, because a bare
-        `+=` on this side raced the switch's worker thread (see that bump's
-        comment). This callable is repaint-only. The forced refetch
-        on_switch starts next is the truth that confirms or corrects the
-        guess. Supplied to TrayController.on_switch as the flip_active
-        callable — see that method's own docstring for why the repaint
-        itself stays here rather than in the controller."""
-        c = self.controller
-        if c.snapshot is None:
-            return
-        for acct in c.snapshot.accounts:
-            acct.active = acct.number == number
-        c.refreshing = False
-        account = c.snapshot.active_account
-        self.set_icon(model.pill_states(account) if account else [],
-                      bool(c.update_pending))
-        self.set_title(model.title_line(account))
-        self.rebuild_menu()
-        if self.popover is not None and self.popover.get_visible():
-            self.popover.refresh_layout()
-
-    # --- update apply / check row --------------------------------------------
-
-    def _on_update(self, _item):
-        """Apply the waiting release. Detached on purpose: the updater
-        restarts this very tray, so it must not be our child."""
-        try:
-            portable.spawn_detached([LAUNCHER, "--update"],
-                                    stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL)
-        except OSError:
-            log.exception("could not start the updater")
-
-    def _on_check_update(self, _item):
-        self.controller._on_check_update()
-
-    # --- TrayHost: the manual check's subprocess -----------------------------
-
-    def check_update_argv(self):
-        return [LAUNCHER, "--check-update", "--json"]
-
-    def _on_refresh(self, _item):
-        self.controller._start_fetch()
-
-    def _on_tui(self, _item):
+    def _on_tui(self):
         """Open `cswap tui` in a terminal. x-terminal-emulator is Debian's
         alternatives name only; Fedora/Arch/openSUSE boxes silently did
         nothing. Try the user's own $TERMINAL first, then the common ones.
@@ -527,9 +333,6 @@ class Tray:
         _remove_pid_file()
         Gtk.main_quit()
 
-    def _on_quit(self, _item):
-        self._quit()
-
     # --- TrayHost: thread -> UI handoff ---------------------------------------
 
     def call_on_ui_thread(self, callback, *args):
@@ -541,24 +344,6 @@ class Tray:
             return False  # never repeat: this is a one-shot delayed call
         GLib.timeout_add_seconds(int(seconds), _fire)
 
-    # --- TrayHost: the optional panel triad -----------------------------------
-
-    @property
-    def has_panel(self):
-        return self.popover is not None
-
-    def show_panel(self):
-        self.popover.show_panel()
-
-    def hide_panel(self):
-        self.popover.hide_panel()
-
-    def panel_visible(self):
-        return self.popover.get_visible()
-
-    def refresh_panel(self):
-        self.popover.refresh_layout()
-
     def _presence_tick(self):
         """Re-announce this device; the counts land on the next poll."""
         presence_client.beat(self.controller.snapshot)
@@ -567,13 +352,7 @@ class Tray:
 
 def main():
     os.makedirs(CACHE_DIR, exist_ok=True)
-    try:
-        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > 200_000:
-            os.remove(LOG_FILE)
-    except OSError:
-        pass
-    logging.basicConfig(filename=LOG_FILE, level=logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s")
+    portable.setup_log(LOG_FILE)
     log.info("ai-smartbar %s starting (interval %ss)", __version__,
              os.environ.get("SMARTBAR_INTERVAL", "60"))
     try:

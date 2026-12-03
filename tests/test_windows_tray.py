@@ -56,26 +56,16 @@ from __future__ import annotations
 
 import ast
 import inspect
-import os
-import re
 import sys
 import textwrap
 import types
 import unittest
 from unittest import mock
 
-import smartbar
+from smartbar.core import panel_tray
 from tests.support import stubs
 
-LINUX_TRAY_PATH = os.path.join(os.path.dirname(smartbar.__file__), "linux", "tray.py")
-
 _STUBBED_MODULES = ("tkinter", "PIL", "PIL.Image", "PIL.ImageTk", "cairo", "pystray")
-
-# A row label that _build_menu writes to the menu literally, in either
-# file: something starting with an emoji/dingbat/arrow glyph, running up to
-# (but not including) the closing quote or an f-string "{" interpolation.
-_GLYPH_LABEL_RE = re.compile(r'["\']([\U0001F300-\U0001FAFF←-⯿][^"\'{]*)')
-
 
 def _install_gui_stubs():
     """Fake tkinter/PIL/PIL.ImageTk/cairo/pystray into sys.modules, via the
@@ -131,7 +121,7 @@ def _bare_tray(mod, snapshot=None):
     building one costs nothing here), mirroring how Tray.__init__ wires the
     two together."""
     tray = mod.Tray.__new__(mod.Tray)
-    tray.controller = mod.TrayController(tray)
+    tray.controller = panel_tray.TrayController(tray)
     tray.controller.snapshot = snapshot
     tray.provider = ""
     tray.confirm = ""
@@ -180,136 +170,46 @@ class TestImportsCleanly(GuiStubbedTestCase):
         self.assertIsNotNone(mod._IMAGETK_IMPORT_ERROR)
 
 
-def _method_body_text(path, method_name):
-    """Just `method_name`'s own source text, not the whole file.
-
-    Needed because a check row's label is not written inline in
-    _build_menu -- it lives inside TrayController._check_row -- so a
-    whole-file substring search would order it by where that method
-    happens to sit textually, not by where it is actually called from
-    within _build_menu. This finds the def line and cuts off at the next
-    same-indent "    def ", isolating exactly the text _build_menu's own
-    body appends things in.
-    """
-    with open(path, encoding="utf-8") as handle:
-        text = handle.read()
-    start = text.index(f"def {method_name}(")
-    rest = text[start:]
-    next_def = rest.find("\n    def ", 1)
-    return rest if next_def == -1 else rest[:next_def]
-
-
-def _marker_order(body_text, markers):
-    """`markers` sorted by each one's first byte-offset in `body_text`."""
-    offsets = {}
-    for marker in markers:
-        offset = body_text.find(marker)
-        if offset == -1:
-            raise ValueError(f"{marker!r} not found in body text")
-        offsets[marker] = offset
-    return sorted(markers, key=lambda m: offsets[m])
-
-
-def _idle_check_label(tray_mod):
-    """The real, current text of the idle "Check for updates" row -- read
-    by actually calling TrayController._check_row in its idle state, not
-    retyped from memory, so a wording change there is caught here too
-    rather than assumed identical between this file and tray.py. The row
-    label now lives on the shared controller, not on either front-end, so
-    a bare controller (no real host needed -- _check_row never touches
-    one) is enough."""
-    controller = tray_mod.TrayController(mock.Mock())
-    controller.checking = False
-    controller.check_result = ""
+def _idle_check_label():
+    """The idle "Check for updates" row label, read off a bare controller
+    (_check_row never touches its host) rather than retyped."""
+    controller = panel_tray.TrayController(mock.Mock())
     label, _clickable = controller._check_row()
     return label
 
 
-# The rows every _build_menu (Linux and this port) always appends
-# regardless of account/update state. "c._check_row()" stands in for the
-# check row's own label, resolved via _idle_check_label instead of a
-# memorized string -- see that helper's docstring. Reads "c._check_row()"
-# (not "self._check_row()") because both front-ends now read the state
-# machine off a local `c = self.controller` alias, per the tray_controller
-# extraction.
-_ALWAYS_PRESENT_MARKERS = (
-    "🔎 Open AI smartbar",
-    "⟳ Refresh now",
-    "c._check_row()",
-    "⚙ Open cswap TUI",
-    "⏻ Quit",
-)
+class TestMenuRendering(GuiStubbedTestCase):
+    """_build_menu turns PanelTray.menu_rows() into pystray items: same
+    order, the Open row as the primary-click default."""
 
-
-class TestMenuRowsMatchLinuxReference(GuiStubbedTestCase):
-    """The Windows menu's row order and row labels must match Linux's,
-    since a user who knows one tray's layout should not be surprised by
-    the other's."""
-
-    def test_expected_row_order_is_read_from_the_linux_source_not_memorized(self):
-        # Sanity on the derivation itself, independent of the Windows port:
-        # scrambling the input order must not survive the sort.
-        body = _method_body_text(LINUX_TRAY_PATH, "_build_menu")
-        order = _marker_order(body, tuple(reversed(_ALWAYS_PRESENT_MARKERS)))
-        self.assertEqual(order, list(_ALWAYS_PRESENT_MARKERS))
-
-    def test_windows_menu_matches_that_order_when_popover_and_check_are_available(self):
-        body = _method_body_text(LINUX_TRAY_PATH, "_build_menu")
-        order = _marker_order(body, _ALWAYS_PRESENT_MARKERS)
+    def test_open_row_first_as_the_default_then_the_actions(self):
         mod = _reimport("smartbar.windows.tray")
-        expected = [_idle_check_label(mod) if marker == "c._check_row()"
-                   else marker for marker in order]
-        with mock.patch.object(mod.update_core, "enabled", return_value=True):
+        with mock.patch.object(panel_tray.update_core, "enabled", return_value=True):
             tray = _bare_tray(mod)
-            tray.popover = object()          # any non-None sentinel
             menu = tray._build_menu()
         rows = [item for item in menu.items
-               if item is not mod.pystray.Menu.SEPARATOR]
-        labels = [item.text for item in rows]
-        self.assertEqual(labels, expected)
-        open_item = rows[0]
-        self.assertEqual(open_item.text, "🔎 Open AI smartbar")
-        # Primary-clicking the tray icon must open the panel: pystray's
-        # `default` flag on the open row is what wires that up. Dropping
-        # it would leave the port's headline interaction silently dead.
-        self.assertTrue(open_item.default,
-                        "the open row must carry pystray's default=True "
-                        "(primary-click) flag")
-        # And the separator sits exactly where both files put it: right
-        # after the open/account block, before the (possibly absent)
-        # update row and "Refresh now".
-        sep_index = menu.items.index(mod.pystray.Menu.SEPARATOR)
-        open_index = menu.items.index(open_item)
-        self.assertEqual(sep_index, open_index + 1)
+                if item is not mod.pystray.Menu.SEPARATOR]
+        self.assertEqual([item.text for item in rows],
+                         ["🔎 Open AI smartbar", "⟳ Refresh now",
+                          _idle_check_label(), "⚙ Open cswap TUI", "⏻ Quit"])
+        # Primary-clicking the tray icon must open the panel.
+        self.assertTrue(rows[0].default)
+        self.assertEqual(menu.items.index(mod.pystray.Menu.SEPARATOR), 1)
 
-    def test_no_glyph_led_menu_label_in_linux_is_missing_from_windows(self):
-        """Every literal, glyph-led row label _build_menu can put in front
-        of a user on Linux must appear literally somewhere in the Windows
-        _build_menu body too -- derived from BOTH files' own source text
-        at test time, not a fixed set copied into this test, so a label
-        ADDED to linux/tray.py and simply forgotten on the Windows port
-        fails this test instead of leaving it green."""
+    def test_the_check_row_reaches_the_controller(self):
         mod = _reimport("smartbar.windows.tray")
-        linux_body = _method_body_text(LINUX_TRAY_PATH, "_build_menu")
-        windows_body = _method_body_text(mod.__file__, "_build_menu")
-        linux_labels = set(_GLYPH_LABEL_RE.findall(linux_body))
-        self.assertTrue(linux_labels, "the glyph regex found nothing -- it broke")
-        missing = sorted(label for label in linux_labels
-                         if label not in windows_body)
-        self.assertEqual(missing, [],
-                        f"label(s) present in linux/tray.py's _build_menu with "
-                        f"no literal match anywhere in windows/tray.py's: "
-                        f"{missing!r}")
+        with mock.patch.object(panel_tray.update_core, "enabled", return_value=True):
+            tray = _bare_tray(mod)
+            with mock.patch.object(tray.controller, "_on_check_update") as check:
+                menu = tray._build_menu()
+                row = next(item for item in menu.items
+                           if getattr(item, "text", "") == _idle_check_label())
+                row.action(tray.icon, row)
+        check.assert_called_once_with()
 
-    def test_loading_row_text_matches_linux_when_there_is_no_popover_or_snapshot(self):
-        # Linux and Windows share the exact literal "Loading…" /
-        # "cswap error — see tray.log" text -- read here, not retyped, so
-        # a wording change in one file is caught.
-        with open(LINUX_TRAY_PATH, encoding="utf-8") as handle:
-            text = handle.read()
-        self.assertIn('"Loading…" if c.failures == 0 else', text)
+    def test_loading_row_when_there_is_no_popover_or_snapshot(self):
         mod = _reimport("smartbar.windows.tray")
-        with mock.patch.object(mod.update_core, "enabled", return_value=False):
+        with mock.patch.object(panel_tray.update_core, "enabled", return_value=False):
             tray = _bare_tray(mod)
             tray.popover = None
             menu = tray._build_menu()
@@ -581,17 +481,6 @@ class TestThreadHandoff(GuiStubbedTestCase):
         tray.call_on_ui_thread.assert_called_once_with(tray.root.quit)
         tray.root.quit.assert_not_called()
 
-    def test_on_check_update_delegates_to_the_controller(self):
-        # The rebuild-marshal itself is TrayController._on_check_update's
-        # job (pinned in test_tray_controller.py's
-        # TestOnCheckUpdateMarshalsTheRebuild/TestEveryUiTouchIsMarshalled)
-        # -- this only pins that the host's thin wrapper reaches it.
-        mod = _reimport("smartbar.windows.tray")
-        tray = _bare_tray(mod)
-        tray.controller = mock.MagicMock(name="controller")
-        tray._on_check_update()
-        tray.controller._on_check_update.assert_called_once_with()
-
 
 class TestSwitchDelegatesToController(GuiStubbedTestCase):
     """_on_switch is pure delegation onto TrayController.on_switch -- the
@@ -616,8 +505,8 @@ class TestBuildMenuAccountRows(GuiStubbedTestCase):
     Neither existing menu test above exercises this combination -- both
     set snapshot=None. Proven necessary by mutation: reintroducing the
     classic in-loop-lambda late-binding bug (closing over the shared loop
-    variable instead of a fresh one per row, as `_account_switch_action`
-    exists specifically to avoid) leaves every other test in this file
+    variable instead of binding each row's own number, as menu_rows'
+    `n=acct.number` default does) leaves every other test in this file
     green while every switchable account row silently switches to
     whichever account happened to be LAST in the loop.
     """
@@ -633,7 +522,7 @@ class TestBuildMenuAccountRows(GuiStubbedTestCase):
         snapshot = core_model.Snapshot(
             accounts=[active, switchable_a, switchable_b])
 
-        with mock.patch.object(mod.update_core, "enabled", return_value=False):
+        with mock.patch.object(panel_tray.update_core, "enabled", return_value=False):
             tray = _bare_tray(mod, snapshot=snapshot)
             tray.popover = None
             menu = tray._build_menu()
@@ -674,14 +563,14 @@ class TestBuildMenuOpenAIRows(GuiStubbedTestCase):
                                     provider="openai")
         snapshot = core_model.Snapshot(accounts=[active], openai=[openai])
 
-        with mock.patch.object(mod.update_core, "enabled", return_value=False):
+        with mock.patch.object(panel_tray.update_core, "enabled", return_value=False):
             tray = _bare_tray(mod, snapshot=snapshot)
             tray.popover = None
             menu = tray._build_menu()
 
         by_text = {item.text: item for item in menu.items
                    if item is not mod.pystray.Menu.SEPARATOR}
-        openai_row = mod.model.menu_row(openai)
+        openai_row = panel_tray.model.menu_row(openai)
         self.assertIn("OpenAI", by_text)
         self.assertIn(openai_row, by_text)
         # Read-only: no switcher exists for ChatGPT logins.
@@ -821,7 +710,7 @@ class TestCheckUpdateArgv(GuiStubbedTestCase):
         mod = _reimport("smartbar.windows.tray")
         tray = _bare_tray(mod)
         self.assertEqual(tray.check_update_argv(),
-                         [mod.sys.executable, mod.LAUNCHER,
+                         [panel_tray.sys.executable, panel_tray.LAUNCHER,
                           "--check-update", "--json"])
 
 
@@ -881,14 +770,14 @@ class TestRefreshMenuSkipsNoOpReassignments(GuiStubbedTestCase):
 
     def test_the_first_refresh_actually_sends_a_menu(self):
         mod = _reimport("smartbar.windows.tray")
-        with mock.patch.object(mod.update_core, "enabled", return_value=False):
+        with mock.patch.object(panel_tray.update_core, "enabled", return_value=False):
             tray = self._tray_ready_to_refresh(mod)
             tray.rebuild_menu()
         self.assertIsNotNone(tray.icon.menu)
 
     def test_an_unchanged_menu_is_not_sent_again(self):
         mod = _reimport("smartbar.windows.tray")
-        with mock.patch.object(mod.update_core, "enabled", return_value=False):
+        with mock.patch.object(panel_tray.update_core, "enabled", return_value=False):
             tray = self._tray_ready_to_refresh(mod)
             tray.rebuild_menu()
             first = tray.icon.menu
@@ -899,7 +788,7 @@ class TestRefreshMenuSkipsNoOpReassignments(GuiStubbedTestCase):
 
     def test_a_menu_whose_text_changed_is_sent(self):
         mod = _reimport("smartbar.windows.tray")
-        with mock.patch.object(mod.update_core, "enabled", return_value=False):
+        with mock.patch.object(panel_tray.update_core, "enabled", return_value=False):
             tray = self._tray_ready_to_refresh(mod)
             tray.rebuild_menu()
             first = tray.icon.menu
@@ -935,7 +824,7 @@ class TestDefaultActionCapabilityUsesPystraysRealFieldName(GuiStubbedTestCase):
     def test_the_open_row_drops_the_default_kwarg_when_unsupported(self):
         sys.modules["pystray"].Icon.HAS_DEFAULT_ACTION = False
         mod = _reimport("smartbar.windows.tray")
-        with mock.patch.object(mod.update_core, "enabled", return_value=False):
+        with mock.patch.object(panel_tray.update_core, "enabled", return_value=False):
             tray = _bare_tray(mod)
             tray.popover = object()
             menu = tray._build_menu()
@@ -1006,7 +895,7 @@ class TestTabActionUpdatesProviderAndLayout(GuiStubbedTestCase):
 
         # The next layout build must carry the provider just set above --
         # this is what actually makes the click switch panel tabs.
-        with mock.patch.object(mod.popover_layout, "build") as fake_build:
+        with mock.patch.object(panel_tray.popover_layout, "build") as fake_build:
             tray._popover_layout(hover="quit")
         _args, kwargs = fake_build.call_args
         self.assertEqual(kwargs.get("provider"), "openai")
@@ -1027,7 +916,7 @@ class TestTabActionUpdatesProviderAndLayout(GuiStubbedTestCase):
         tray = _bare_tray(mod)
         tray.controller.system = {"leftovers": {"rows": []},
                                   "busy": {"rows": []}}
-        with mock.patch.object(mod.popover_layout, "build") as fake_build:
+        with mock.patch.object(panel_tray.popover_layout, "build") as fake_build:
             tray._popover_layout()
         self.assertIs(fake_build.call_args.kwargs["system"],
                       tray.controller.system)
