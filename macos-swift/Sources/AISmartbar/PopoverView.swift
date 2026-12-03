@@ -365,7 +365,10 @@ struct PopoverView: View {
             // Both describe cswap's Claude poll, so they stay off the other
             // tabs: the OpenAI cards carry their own "Usage measured" hover,
             // and a failed Claude poll says nothing about OpenAI or System.
-            if selectedProvider == "claude", let updated = store.dataUpdated {
+            // Measurement time: when cswap read the usage API, not when we
+            // last ran cswap (its store may serve older data). No poll-time
+            // fallback — with no measurement at all, print nothing.
+            if selectedProvider == "claude", let updated = store.snapshot?.dataDate {
                 Text("Updated \(updated.formatted(date: .omitted, time: .shortened))")
                     .font(.system(size: 12.5))
                     .foregroundStyle(palette.textTertiary)

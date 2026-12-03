@@ -62,14 +62,7 @@ final class UpdateStatus: ObservableObject {
         }
     }
 
-    private static var stateURL: URL {
-        let env = ProcessInfo.processInfo.environment
-        let dir = env["SMARTBAR_CACHE_DIR"].flatMap { $0.isEmpty ? nil : $0 }
-            ?? FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".cache/ai-smartbar").path
-        return URL(fileURLWithPath: dir)
-            .appendingPathComponent("update-state.json")
-    }
+    private static var stateURL: URL { Launcher.cacheFile("update-state.json") }
 
     /// Cheap: a small local JSON file, re-read whenever the popover opens.
     func reload() {

@@ -1,8 +1,8 @@
 """Stage 04's icon language exists twice, in two languages. Pin them
 together.
 
-ProviderMark.swift is the Swift twin of popover_draw.py's four drawing
-functions (claude/openai/pause/warn), and two call sites —
+ProviderMark.swift is the Swift twin of popover_draw.py's drawing
+functions (claude/openai/warn), and two call sites —
 PopoverView.tabButton and AccountCardView's blocked state line — each
 duplicate a "glyph beside a line of text" size as a SwiftUI frame/spacing
 literal: TAB_MARK/TAB_MARK_GAP for the tab marks, INLINE_ICON/
@@ -32,8 +32,9 @@ CARD_SOURCE = os.path.join(SWIFT_DIR, "AccountCardView.swift")
 # a drawn Swift twin. "refresh"/"close"/"power"/"quit" stay SF-Symbol-driven
 # on macOS — they are not part of this parity claim. "clock" was one of
 # these until the metric row's countdown became words ("resets in 1h 37m"),
-# which say what a clock glyph beside them would only repeat.
-NEW_KINDS = {"claude", "openai", "pause", "warn"}
+# which say what a clock glyph beside them would only repeat. "pause" is
+# drawn on the Python side only: macOS's footer uses an SF Symbol there.
+NEW_KINDS = {"claude", "openai", "warn"}
 
 
 def _read(path: str) -> str:

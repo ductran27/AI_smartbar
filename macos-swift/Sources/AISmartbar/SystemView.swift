@@ -1,5 +1,5 @@
-// The System tab: machine vitals (per-core CPU, a 60-minute history, memory)
-// over three cards, plus Leftovers and Busy process lists. Every string comes
+// The System tab: one vitals card (per-core CPU, 60-minute CPU and memory
+// trends) plus Leftovers and Busy process lists. Every string comes
 // from the payload (core/sysmon.py); this view only lays them out and colours
 // each bar by the used-ramp of its own value — the panel's one rule, that
 // saturation means "how much is spent". The live stream is started while this

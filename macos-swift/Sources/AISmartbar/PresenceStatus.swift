@@ -17,7 +17,6 @@ final class PresenceStatus: ObservableObject {
     @Published private(set) var counts: [String: Int] = [:]
 
     private var beatTimer: Timer?
-    private var readTimer: Timer?
     private var activationObserver: NSObjectProtocol?
     private var terminateObserver: NSObjectProtocol?
     private var lastSnapshot: Snapshot?
@@ -62,16 +61,9 @@ final class PresenceStatus: ObservableObject {
     init() {
         reload()
         guard Self.isEnabled else { return }
-        // Reading is a small local file; beating talks to the network. They
-        // run at different rates on purpose — the file is re-read often so
-        // ANOTHER device joining shows up promptly, while this device
-        // announces itself only as often as it needs to.
-        let readTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) {
-            [weak self] _ in
-            Task { @MainActor in self?.reload() }
-        }
-        readTimer.tolerance = 10
-        self.readTimer = readTimer
+        // Only a beat rewrites the state file, and each beat re-reads it as
+        // its runner exits — so the beat timer alone keeps the counts
+        // current (and ages them out). Opening the popover re-reads too.
         let beatTimer = Timer.scheduledTimer(withTimeInterval: Self.interval,
                                              repeats: true) { [weak self] _ in
             Task { @MainActor in self?.beat() }
@@ -96,20 +88,12 @@ final class PresenceStatus: ObservableObject {
 
     deinit {
         beatTimer?.invalidate()
-        readTimer?.invalidate()
         for observer in [activationObserver, terminateObserver] {
             if let observer { NotificationCenter.default.removeObserver(observer) }
         }
     }
 
-    private static var stateURL: URL {
-        let env = ProcessInfo.processInfo.environment
-        let dir = env["SMARTBAR_CACHE_DIR"].flatMap { $0.isEmpty ? nil : $0 }
-            ?? FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".cache/ai-smartbar").path
-        return URL(fileURLWithPath: dir)
-            .appendingPathComponent("presence-state.json")
-    }
+    private static var stateURL: URL { Launcher.cacheFile("presence-state.json") }
 
     func reload() {
         // Opting out hides the badges at once rather than leaving whatever
@@ -160,11 +144,11 @@ final class PresenceStatus: ObservableObject {
         guard let body = try? JSONSerialization.data(withJSONObject: payload)
         else { return }
         Task.detached(priority: .utility) {
-            Self.spawn(["--presence-beat"], stdin: body)
-            // The runner writes its state file when it finishes; give the
-            // round trip a moment, then show what it found.
-            try? await Task.sleep(nanoseconds: 8_000_000_000)
-            await MainActor.run { [weak self] in self?.reload() }
+            // The runner writes its state file as it finishes: show what it
+            // found the moment it exits, however long the round trip took.
+            Self.spawn(["--presence-beat"], stdin: body) {
+                Task { @MainActor in self.reload() }
+            }
         }
     }
 
@@ -174,58 +158,13 @@ final class PresenceStatus: ObservableObject {
         Self.spawn(["--presence-leave"], stdin: Data())
     }
 
-    /// The checkout this bundle was built from. The app is a COPY in
-    /// ~/Applications and has no idea where the repo is, so: what the
-    /// installer baked into the LaunchAgent, else what the updater
-    /// recorded, else the conventional location.
-    // Shared with PlanStatus, which spawns the same launcher.
-    nonisolated static func repoRoot() -> String? {
-        let env = ProcessInfo.processInfo.environment
-        if let baked = env["SMARTBAR_REPO_ROOT"], !baked.isEmpty { return baked }
-        let cache = env["SMARTBAR_CACHE_DIR"].flatMap { $0.isEmpty ? nil : $0 }
-            ?? FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".cache/ai-smartbar").path
-        let updateState = URL(fileURLWithPath: cache)
-            .appendingPathComponent("update-state.json")
-        if let data = try? Data(contentsOf: updateState),
-           let raw = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-           let root = raw["repoRoot"] as? String, !root.isEmpty {
-            return root
-        }
-        let fallback = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("AI_smartbar").path
-        if FileManager.default.isExecutableFile(
-            atPath: fallback + "/bin/ai-smartbar") {
-            return fallback
-        }
-        // Last resort: a DMG copy has no checkout at all, so package-dmg.sh
-        // ships one inside the app. Only a DMG build has this directory, so a
-        // checkout copy never reaches here — the fallback is self-gating.
-        return bundledBackendRoot()
-    }
-
-    /// The Python backend install/package-dmg.sh copies into the app bundle
-    /// (Contents/Resources/backend), so a dragged-in DMG copy with no clone can
-    /// still run the launcher-backed features (System tab, OpenAI card, account
-    /// removal). nil for a checkout build, which ships no such directory.
-    nonisolated static func bundledBackendRoot() -> String? {
-        guard let resources = Bundle.main.resourceURL else { return nil }
-        let root = resources.appendingPathComponent("backend").path
-        return FileManager.default.isExecutableFile(
-            atPath: root + "/bin/ai-smartbar") ? root : nil
-    }
-
     /// Fire and forget. Presence must never be able to stall the UI, so
-    /// nothing here is waited on and every failure is silent.
-    nonisolated private static func spawn(_ arguments: [String], stdin: Data) {
-        // Same launcher resolution as every other caller, including the
-        // bundled-backend interpreter injection a DMG copy needs.
-        guard let (executable, args) = Launcher.invocation(arguments) else { return }
-        let process = Process()
-        process.executableURL = executable
-        process.arguments = args
-        // One PATH fix for every helper — Launcher.environment().
-        process.environment = Launcher.environment()
+    /// nothing here is waited on and every failure is silent. `onExit` runs
+    /// (off the main thread) when the runner ends.
+    nonisolated private static func spawn(_ arguments: [String], stdin: Data,
+                                          onExit: (@Sendable () -> Void)? = nil) {
+        guard let process = Launcher.process(arguments) else { return }
+        if let onExit { process.terminationHandler = { _ in onExit() } }
         let input = Pipe()
         process.standardInput = input
         process.standardOutput = FileHandle.nullDevice

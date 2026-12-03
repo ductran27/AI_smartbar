@@ -71,13 +71,6 @@ final class UsageStore: ObservableObject {
 
     var isStale: Bool { consecutiveFailures > 0 && snapshot != nil }
 
-    /// Measurement time for the header: when cswap read the usage API, not
-    /// when we last ran cswap (its store may have served older data).
-    // No lastRefresh fallback: with no measurement at all (every slot
-    // relogin_required) the header printed the cswap POLL time as if it
-    // were the API measurement time; the painted hosts print nothing.
-    var dataUpdated: Date? { snapshot?.dataDate }
-
     var accessibilitySummary: String {
         if consecutiveFailures >= 3 { return "AI smartbar: no data" }
         guard let account = snapshot?.activeAccount else { return "AI smartbar: loading" }

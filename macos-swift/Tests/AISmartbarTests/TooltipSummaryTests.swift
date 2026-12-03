@@ -12,12 +12,12 @@ final class TooltipSummaryTests: XCTestCase {
         key: String, label: String, pct: Double,
         resetsAt: String, countdown: String
     ) -> Metric {
-        Metric(key: key, label: label, short: label, pct: pct,
+        Metric(key: key, label: label, pct: pct,
                resetsAt: resetsAt, countdown: countdown)
     }
 
     private func account(email: String, metrics: [Metric]) -> Account {
-        Account(number: 1, email: email, org: "", active: true, ok: true,
+        Account(number: 1, email: email, active: true, ok: true,
                 status: "ok", metrics: metrics, fetchedAt: nil)
     }
 

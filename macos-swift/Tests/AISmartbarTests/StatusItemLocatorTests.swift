@@ -3,7 +3,7 @@
 // Re-assigning NSView.toolTip reinstalls the view's tooltip tracking
 // rectangle; doing that while the tooltip is on screen makes it linger and
 // dismiss slowly. The MenuBarExtra label closure re-runs on every SwiftUI
-// publish (five app-level stores, several ticks a minute between them), so the
+// publish of the stores it reads (usage and updates), so the
 // locator must apply a write only when the text has actually changed — the
 // same "only write when the value moved" rule UsageStore uses for @Published.
 import XCTest

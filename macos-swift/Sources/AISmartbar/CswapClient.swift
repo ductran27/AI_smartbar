@@ -91,40 +91,14 @@ enum CswapClient {
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    /// Run a process to completion with a kill-timer. Returns
-    /// (terminationStatus, stdout, stderr).
+    /// Run a process to completion with a kill-timer (see ProcessRunner).
     private static func runProcess(
         _ executable: String, arguments: [String], timeout: Double
-    ) throws -> (status: Int32, stdout: Data, stderr: Data) {
+    ) throws -> ProcessRunner.Result {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-        try process.run()
-
-        let killTimer = DispatchWorkItem {
-            if process.isRunning { process.terminate() }
-        }
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout,
-                                          execute: killTimer)
-        // Drain BOTH pipes before waiting: a child writing more than the
-        // 64 KB pipe buffer (a chatty venv python on stderr, a long list)
-        // blocks on write while we block in waitUntilExit — a deadlock the
-        // kill timer only resolves 40 s later as "cswap failed (rc=15)".
-        var errData = Data()
-        let drained = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
-            errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-            drained.signal()
-        }
-        let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        drained.wait()
-        process.waitUntilExit()
-        killTimer.cancel()
-        return (process.terminationStatus, outData, errData)
+        return try ProcessRunner.run(process, timeout: timeout)
     }
 
     @discardableResult

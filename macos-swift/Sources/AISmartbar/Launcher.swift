@@ -9,10 +9,60 @@
 import Foundation
 
 enum Launcher {
+    /// Longest a launcher call may run. The slowest real one is
+    /// `--check-update`'s git fetch; anything past this is a hang.
+    static let timeoutSeconds: TimeInterval = 120
+
+    /// A file in the app's cache directory — mirror of
+    /// smartbar/core/paths.cache_dir (SMARTBAR_CACHE_DIR, else
+    /// ~/.cache/ai-smartbar), where the Python runners leave their state.
+    static func cacheFile(_ name: String) -> URL {
+        let env = ProcessInfo.processInfo.environment
+        let dir = env["SMARTBAR_CACHE_DIR"].flatMap { $0.isEmpty ? nil : $0 }
+            ?? FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".cache/ai-smartbar").path
+        return URL(fileURLWithPath: dir).appendingPathComponent(name)
+    }
+
+    /// The checkout this bundle was built from. The app is a COPY in
+    /// ~/Applications and has no idea where the repo is, so: what the
+    /// installer baked into the LaunchAgent, else what the updater
+    /// recorded, else the conventional location.
+    static func repoRoot() -> String? {
+        let env = ProcessInfo.processInfo.environment
+        if let baked = env["SMARTBAR_REPO_ROOT"], !baked.isEmpty { return baked }
+        if let data = try? Data(contentsOf: cacheFile("update-state.json")),
+           let raw = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let root = raw["repoRoot"] as? String, !root.isEmpty {
+            return root
+        }
+        let fallback = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("AI_smartbar").path
+        if FileManager.default.isExecutableFile(
+            atPath: fallback + "/bin/ai-smartbar") {
+            return fallback
+        }
+        // Last resort: a DMG copy has no checkout at all, so package-dmg.sh
+        // ships one inside the app. Only a DMG build has this directory, so a
+        // checkout copy never reaches here — the fallback is self-gating.
+        return bundledBackendRoot()
+    }
+
+    /// The Python backend install/package-dmg.sh copies into the app bundle
+    /// (Contents/Resources/backend), so a dragged-in DMG copy with no clone can
+    /// still run the launcher-backed features (System tab, OpenAI card, account
+    /// removal). nil for a checkout build, which ships no such directory.
+    static func bundledBackendRoot() -> String? {
+        guard let resources = Bundle.main.resourceURL else { return nil }
+        let root = resources.appendingPathComponent("backend").path
+        return FileManager.default.isExecutableFile(
+            atPath: root + "/bin/ai-smartbar") ? root : nil
+    }
+
     /// The installed/dev checkout's launcher, or nil when it cannot be found
     /// or is not executable (the callers keep their last-good data then).
     static func path() -> String? {
-        guard let root = PresenceStatus.repoRoot() else { return nil }
+        guard let root = repoRoot() else { return nil }
         let launcher = root + "/bin/ai-smartbar"
         return FileManager.default.isExecutableFile(atPath: launcher)
             ? launcher : nil
@@ -54,7 +104,7 @@ enum Launcher {
     /// on python3 being on PATH.
     static func invocation(_ args: [String]) -> (URL, [String])? {
         guard let launcher = path() else { return nil }
-        if let bundled = PresenceStatus.bundledBackendRoot(),
+        if let bundled = bundledBackendRoot(),
            launcher == bundled + "/bin/ai-smartbar",
            let python = python() {
             return (URL(fileURLWithPath: python), [launcher] + args)
@@ -75,16 +125,11 @@ enum Launcher {
     }
 
     /// Run the launcher and return its raw stdout, or nil on any failure
-    /// (missing checkout, launch error).
+    /// (missing checkout, launch error). A run past `timeoutSeconds` is
+    /// killed and yields whatever it printed, which then fails to decode.
     static func run(_ args: [String]) -> Data? {
         guard let process = process(args) else { return nil }
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return nil }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return data
+        return try? ProcessRunner.run(process, timeout: timeoutSeconds).stdout
     }
 
     /// Run the launcher and decode its stdout as a JSON object, or nil.
@@ -92,12 +137,5 @@ enum Launcher {
         guard let data = run(args) else { return nil }
         return (try? JSONSerialization.jsonObject(with: data))
             as? [String: Any]
-    }
-
-    /// Run the launcher and decode its stdout into a Decodable type, or nil.
-    static func decode<T: Decodable>(_ type: T.Type,
-                                     _ args: [String]) -> T? {
-        guard let data = run(args) else { return nil }
-        return try? JSONDecoder().decode(type, from: data)
     }
 }

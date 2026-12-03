@@ -128,6 +128,7 @@ final class SystemStatus: ObservableObject {
         let output = Pipe()
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
+        let lines = LineBuffer()
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let chunk = handle.availableData
             guard !chunk.isEmpty else {
@@ -137,9 +138,9 @@ final class SystemStatus: ObservableObject {
                 handle.readabilityHandler = nil
                 return
             }
-            for line in chunk.split(separator: UInt8(ascii: "\n")) {
+            for line in lines.append(chunk) {
                 guard var decoded = try? JSONDecoder().decode(
-                    SystemPayload.self, from: Data(line)) else { continue }
+                    SystemPayload.self, from: line) else { continue }
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     if !self.pendingKills.isEmpty {
@@ -215,5 +216,21 @@ final class SystemStatus: ObservableObject {
                 self?.refresh()
             }
         }
+    }
+}
+
+/// Splits the stream into whole lines. A payload line can outgrow one pipe
+/// read, so a trailing partial line waits for the rest instead of failing to
+/// decode in two halves. FileHandle calls its readability handler serially,
+/// so one handler owning this needs no lock.
+private final class LineBuffer: @unchecked Sendable {
+    private var pending = Data()
+
+    func append(_ chunk: Data) -> [Data] {
+        pending.append(chunk)
+        guard let end = pending.lastIndex(of: UInt8(ascii: "\n")) else { return [] }
+        let complete = pending[..<end]
+        pending = Data(pending[pending.index(after: end)...])
+        return complete.split(separator: UInt8(ascii: "\n")).map { Data($0) }
     }
 }

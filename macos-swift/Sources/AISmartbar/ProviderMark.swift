@@ -1,5 +1,5 @@
-// Four small marks — claude, openai, pause, warn — drawn
-// from Path geometry rather than SF Symbols. SF Symbols exist only on
+// Four small marks — the claude, openai and system tab marks and the
+// card's warn — drawn from Path geometry rather than SF Symbols. SF Symbols exist only on
 // macOS, and every one of these marks also has to run through Linux's
 // cairo painter (popover_draw._draw_glyph, one drawing function per kind);
 // reaching for an SF Symbol here and a hand-picked cairo path there is
@@ -56,12 +56,11 @@ struct ProviderMark: View {
     }
 
     /// Everything drawn with `.fill()` — solid marks read as "presence"
-    /// (claude's starburst, pause's bars), or, for `warn`, the one filled
+    /// (claude's starburst), or, for `warn`, the one filled
     /// dot under an otherwise stroked triangle.
     private func filledPath(size: CGFloat) -> Path {
         switch kind {
         case "claude": return claudePath(size: size)
-        case "pause": return pausePath(size: size)
         case "warn": return warnDotPath(size: size)
         default: return Path()
         }
@@ -167,27 +166,5 @@ struct ProviderMark: View {
         let dotR = size * 0.05
         return Path(ellipseIn: CGRect(x: cx - dotR, y: cy + r * 0.5 - dotR,
                                       width: dotR * 2, height: dotR * 2))
-    }
-
-    // MARK: - pause — two rounded vertical bars, filled (mirror of
-    // popover_draw._draw_pause). Prefixes the footer's "Update held"
-    // label the same way the existing "pause.circle" SF Symbol already
-    // does there — that call site is untouched; this exists for the
-    // Python side, which had no icon there before stage 04 at all.
-
-    private func pausePath(size: CGFloat) -> Path {
-        var path = Path()
-        let barW = size * 0.22
-        let barH = size * 0.78
-        let gap = size * 0.18
-        let cx = size / 2, cy = size / 2
-        let top = cy - barH / 2
-        let signs: [CGFloat] = [-1, 1]
-        for dx in signs {
-            let x = cx + dx * (gap / 2 + barW / 2) - barW / 2
-            path.addPath(Path(roundedRect: CGRect(x: x, y: top, width: barW, height: barH),
-                              cornerRadius: barW / 2))
-        }
-        return path
     }
 }

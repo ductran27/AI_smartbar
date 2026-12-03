@@ -7,21 +7,17 @@ import Foundation
 // tests/fixtures/cswap_list.json for a captured real payload)
 
 struct CswapList: Decodable {
-    var schemaVersion: Int?
-    var activeAccountNumber: Int?
     var accounts: [CswapAccountRaw]?
 }
 
 struct CswapAccountRaw: Decodable {
     var number: Int?
     var email: String?
-    var organizationName: String?
     var organizationUuid: String?
     var active: Bool?
     var usageStatus: String?
     var usage: CswapUsageRaw?
     var usageFetchedAt: String?    // when cswap actually read the usage API
-    var usageAgeSeconds: Double?   // age of that measurement at list time
 }
 
 struct CswapUsageRaw: Decodable {
@@ -35,7 +31,6 @@ struct CswapWindowRaw: Decodable {
     var pct: Double?
     var resetsAt: String?
     var countdown: String?
-    var clock: String?
 }
 
 struct CswapScopedRaw: Decodable {
@@ -43,7 +38,6 @@ struct CswapScopedRaw: Decodable {
     var pct: Double?
     var resetsAt: String?
     var countdown: String?
-    var clock: String?
 }
 
 // MARK: - Domain
@@ -119,7 +113,6 @@ enum AccountState {
 struct Metric: Identifiable, Equatable {
     var key: String        // "5h", "7d", "spend", or "scoped:<Name>"
     var label: String      // "5h", "7d", "Spend", "Fable"
-    var short: String      // "5h", "7d", "$", "F"
     var pct: Double        // % used, as reported by cswap (the /usage scale)
     var resetsAt: String
     var countdown: String  // preformatted by cswap, e.g. "4h 3m"
@@ -131,8 +124,7 @@ struct Metric: Identifiable, Equatable {
     /// cswap re-formats it on every list call, so comparing it made every
     /// poll look like a change and re-rendered every card for nothing.
     static func == (lhs: Metric, rhs: Metric) -> Bool {
-        lhs.key == rhs.key && lhs.label == rhs.label && lhs.short == rhs.short
-            && lhs.pct == rhs.pct && lhs.resetsAt == rhs.resetsAt
+        lhs.key == rhs.key && lhs.label == rhs.label && lhs.pct == rhs.pct && lhs.resetsAt == rhs.resetsAt
             && (!lhs.resetsAt.isEmpty || lhs.countdown == rhs.countdown)
     }
     var isScoped: Bool { key.hasPrefix("scoped:") }
@@ -182,7 +174,6 @@ private func metricWindowSeconds(forKey key: String) -> Double? {
 struct Account: Identifiable, Equatable {
     var number: Int
     var email: String
-    var org: String
     var orgUuid: String = ""      // cswap organizationUuid; see identity
     var active: Bool
     var ok: Bool           // usageStatus == "ok" and usage present
@@ -218,10 +209,6 @@ struct Account: Identifiable, Equatable {
 
     var generalWorst: Metric? {
         metrics.filter { !$0.isScoped }.max(by: { $0.pct < $1.pct })
-    }
-
-    var scopedWorst: Metric? {
-        metrics.filter { $0.isScoped }.max(by: { $0.pct < $1.pct })
     }
 
     var worstPct: Double { metrics.map { $0.pct }.max() ?? 0 }
@@ -302,7 +289,6 @@ struct Account: Identifiable, Equatable {
 
 struct Snapshot: Equatable {
     var accounts: [Account]
-    var schemaWarning: String?
 
     var activeAccount: Account? { accounts.first(where: { $0.active }) }
 
@@ -329,23 +315,19 @@ struct Snapshot: Equatable {
         } catch {
             throw CswapError.badJSON(String(describing: error))
         }
-        var warning: String?
-        if decoded.schemaVersion != 1 {
-            warning = "unexpected cswap schemaVersion \(String(describing: decoded.schemaVersion))"
-        }
         let accounts: [Account] = (decoded.accounts ?? []).map { raw in
             let status = raw.usageStatus ?? ""
             let ok = status == "ok" && raw.usage != nil
             var metrics: [Metric] = []
             if ok, let usage = raw.usage {
                 if let window = usage.fiveHour {
-                    metrics.append(Metric(key: "5h", label: "5h", short: "5h",
+                    metrics.append(Metric(key: "5h", label: "5h",
                                           pct: window.pct ?? 0,
                                           resetsAt: window.resetsAt ?? "",
                                           countdown: window.countdown ?? ""))
                 }
                 if let window = usage.sevenDay {
-                    metrics.append(Metric(key: "7d", label: "7d", short: "7d",
+                    metrics.append(Metric(key: "7d", label: "7d",
                                           pct: window.pct ?? 0,
                                           resetsAt: window.resetsAt ?? "",
                                           countdown: window.countdown ?? ""))
@@ -357,7 +339,7 @@ struct Snapshot: Equatable {
                     // showing a reset time on Linux/Windows and nothing on
                     // macOS. Pinned by test_cswap_parity.py's
                     // TestEveryWindowKeepsItsResetTime.
-                    metrics.append(Metric(key: "spend", label: "Spend", short: "$",
+                    metrics.append(Metric(key: "spend", label: "Spend",
                                           pct: window.pct ?? 0,
                                           resetsAt: window.resetsAt ?? "",
                                           countdown: window.countdown ?? ""))
@@ -365,7 +347,6 @@ struct Snapshot: Equatable {
                 for scoped in usage.scoped ?? [] {
                     let name = (scoped.name?.isEmpty == false) ? scoped.name! : "?"
                     metrics.append(Metric(key: "scoped:\(name)", label: name,
-                                          short: String(name.prefix(1)).uppercased(),
                                           pct: scoped.pct ?? 0,
                                           resetsAt: scoped.resetsAt ?? "",
                                           countdown: scoped.countdown ?? ""))
@@ -373,7 +354,6 @@ struct Snapshot: Equatable {
             }
             return Account(number: raw.number ?? 0,
                            email: raw.email ?? "?",
-                           org: raw.organizationName ?? "",
                            orgUuid: raw.organizationUuid ?? "",
                            active: raw.active ?? false,
                            ok: ok,
@@ -381,7 +361,7 @@ struct Snapshot: Equatable {
                            metrics: metrics,
                            fetchedAt: TimeRemaining.parseISO(raw.usageFetchedAt ?? ""))
         }
-        return Snapshot(accounts: accounts, schemaWarning: warning)
+        return Snapshot(accounts: accounts)
     }
 }
 

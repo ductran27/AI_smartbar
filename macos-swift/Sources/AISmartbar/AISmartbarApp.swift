@@ -8,11 +8,15 @@ import SwiftUI
 @main
 struct AISmartbarApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    // Only the two stores the menu-bar label reads are observed here: an
+    // App-level @StateObject re-runs the whole scene on every publish, and
+    // the System tab's live stream publishes every second. The others are
+    // held, not watched — PopoverView observes them itself.
     @StateObject private var store = UsageStore()
     @StateObject private var updates = UpdateStatus()
-    @StateObject private var plans = PlanStatus()
-    @StateObject private var openai = OpenAIStatus()
-    @StateObject private var system = SystemStatus()
+    private let plans = PlanStatus()
+    private let openai = OpenAIStatus()
+    private let system = SystemStatus()
 
     // Optional menu-bar text label — off by default (see AppOptionsMenu's
     // "Menu bar" section, which writes these same keys). The mode says what
@@ -162,8 +166,8 @@ final class StatusItemLocator {
     /// thing macOS actually renders on hover — the SwiftUI `.help()` modifier
     /// is silently dropped on a MenuBarExtra label.
     ///
-    /// The label closure that calls this re-runs on every SwiftUI publish (any
-    /// of the five app-level stores, several ticks a minute between them), but
+    /// The label closure that calls this re-runs on every publish of the two
+    /// stores the label reads (usage and updates), but
     /// the tooltip text only moves when the live reset countdown ticks (~once a
     /// minute). Skipping the unchanged writes is not just economy: re-assigning
     /// `toolTip` reinstalls the view's tooltip tracking rectangle, and doing

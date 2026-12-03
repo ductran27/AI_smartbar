@@ -84,22 +84,27 @@ struct MetricBarRow: View {
                     // the bar instead of cutting a notch through it. nil
                     // (no stated window length, or an unparseable/expired
                     // resetsAt) means no caret at all rather than a guessed
-                    // one.
-                    if let pace = metric.paceFraction() {
-                        let half: CGFloat = 1   // PACE_W / 2
-                        let center = min(max(geo.size.width * CGFloat(pace), half),
-                                        geo.size.width - half)
-                        Rectangle()
-                            .fill(palette.pace)
-                            // PACE_W x PACE_H in the shared theme.
-                            .frame(width: 2, height: 4)
-                            // BAR_H / 2 + PACE_H / 2: the ZStack centres its
-                            // children on the bar, so this drops the tick to
-                            // sit flush under it. It draws into the 9pt
-                            // ROW_GAP below (AccountCardView's VStack
-                            // spacing), which is why the row still measures
-                            // ROW_H exactly.
-                            .offset(x: center - half, y: 5.75)
+                    // one. Inside its own per-minute TimelineView, like the
+                    // countdown: the card is `.equatable()` and skips
+                    // re-rendering while the data holds still, so a caret
+                    // read from Date() in the row body froze in place.
+                    TimelineView(.everyMinute) { context in
+                        if let pace = metric.paceFraction(now: context.date) {
+                            let half: CGFloat = 1   // PACE_W / 2
+                            let center = min(max(geo.size.width * CGFloat(pace), half),
+                                            geo.size.width - half)
+                            Rectangle()
+                                .fill(palette.pace)
+                                // PACE_W x PACE_H in the shared theme.
+                                .frame(width: 2, height: 4)
+                                // BAR_H / 2 + PACE_H / 2: the ZStack centres
+                                // its children on the bar, so this drops the
+                                // tick to sit flush under it. It draws into
+                                // the 9pt ROW_GAP below (AccountCardView's
+                                // VStack spacing), which is why the row still
+                                // measures ROW_H exactly.
+                                .offset(x: center - half, y: 5.75)
+                        }
                     }
                 }
             }

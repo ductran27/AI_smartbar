@@ -255,7 +255,7 @@ class TestTheDmgBundlesTheBackend(unittest.TestCase):
         self.assertNotIn("Contents/Resources/backend", read(MACOS))
 
     def test_swift_falls_back_to_the_bundled_backend(self):
-        swift = read(os.path.join(SRC, "PresenceStatus.swift"))
+        swift = read(os.path.join(SRC, "Launcher.swift"))
         self.assertIn("bundledBackendRoot", swift)
         self.assertIn('appendingPathComponent("backend")', swift)
 

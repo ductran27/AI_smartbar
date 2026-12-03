@@ -80,7 +80,6 @@ final class OpenAIStatus: ObservableObject {
                 metric in
                 Metric(key: metric["key"] as? String ?? "?",
                        label: metric["label"] as? String ?? "?",
-                       short: metric["short"] as? String ?? "?",
                        pct: (metric["pct"] as? NSNumber)?.doubleValue ?? 0,
                        resetsAt: metric["resetsAt"] as? String ?? "",
                        countdown: "")
@@ -88,7 +87,6 @@ final class OpenAIStatus: ObservableObject {
             var account = Account(
                 number: index + 1,
                 email: row["email"] as? String ?? "?",
-                org: "",
                 active: row["active"] as? Bool ?? false,
                 ok: (row["status"] as? String ?? "") == "ok",
                 status: row["status"] as? String ?? "",
