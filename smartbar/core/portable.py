@@ -16,8 +16,13 @@ function body instead of at module scope.
 
 from __future__ import annotations
 
+import json
+import logging
+import os
 import subprocess
 import sys
+import tempfile
+import time
 
 #: Mutually exclusive Windows CreateProcess flags, kept here as a comment
 #: because the two functions below each use exactly one of them:
@@ -138,3 +143,58 @@ def no_window() -> dict:
         # do with the branch under test.
         return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
     return {}
+
+
+def read_json_dict(path: str):
+    """The JSON object stored at `path`, or None when the file is missing,
+    unreadable, or holds anything other than an object."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            value = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def write_json_atomic(path: str, data, **dump_kwargs) -> None:
+    """Write `data` as JSON so a concurrent reader never sees half a file.
+
+    A per-call temp name (two overlapping writers once shared one fixed
+    "<path>.tmp" and promoted each other's half-written state), then
+    os.replace — retried briefly because on Windows a reader holding the file
+    open blocks the swap. Creates the directory. Raises OSError, and never
+    leaves the temp file behind."""
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    stem = os.path.splitext(os.path.basename(path))[0]
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=f".{stem}-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, **dump_kwargs)
+        for attempt in range(3):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.2)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def setup_log(path: str, max_bytes: int = 200_000) -> None:
+    """Send INFO+ logging to `path`. Past `max_bytes` the file moves aside to
+    `<path>.old` (one generation kept) — a runner started every few minutes
+    must not grow its log for ever."""
+    try:
+        if os.path.getsize(path) > max_bytes:
+            os.replace(path, path + ".old")
+    except OSError:
+        pass
+    logging.basicConfig(filename=path, level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")

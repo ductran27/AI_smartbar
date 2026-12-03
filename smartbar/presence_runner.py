@@ -43,31 +43,14 @@ def _stamp(now: float) -> str:
 
 
 def load_state() -> dict:
-    try:
-        with open(STATE_FILE) as handle:
-            state = json.load(handle)
-        if isinstance(state, dict):
-            return state
-    except (OSError, ValueError):
-        pass
-    return {}
+    return portable.read_json_dict(STATE_FILE) or {}
 
 
 def save_state(state: dict) -> None:
-    tmp = ""
     try:
-        os.makedirs(CACHE_DIR, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=CACHE_DIR, prefix=".presence-state-")
-        with os.fdopen(fd, "w") as handle:
-            json.dump(state, handle, indent=1)
-        os.replace(tmp, STATE_FILE)
+        portable.write_json_atomic(STATE_FILE, state, indent=1)
     except OSError:
         log.exception("could not persist presence state")
-        if tmp:
-            try:
-                os.unlink(tmp)     # a failed replace was leaking the temp
-            except OSError:
-                pass
 
 
 def device_id() -> str:
@@ -184,13 +167,7 @@ def _accounts():
 
 
 def _setup_log() -> None:
-    try:
-        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > LOG_MAX:
-            os.remove(LOG_FILE)
-    except OSError:
-        pass
-    logging.basicConfig(filename=LOG_FILE, level=logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s")
+    portable.setup_log(LOG_FILE, LOG_MAX)
 
 
 def _lock():

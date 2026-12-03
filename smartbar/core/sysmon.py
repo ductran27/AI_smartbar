@@ -16,6 +16,7 @@ exactly this, so `_rule_for` matches `exe` against argv[0] and the optional
 """
 from __future__ import annotations
 
+import functools
 import math
 import os
 import re
@@ -137,11 +138,19 @@ def exe_token(args: str) -> str:
     return (args if cut < 0 else args[:cut]).strip()
 
 
+_COMPILED_RULES = [(rule, re.compile(rule.exe),
+                    re.compile(rule.flag) if rule.flag else None)
+                   for rule in JUNK_RULES + LEFTOVER_RULES]
+
+
+@functools.lru_cache(maxsize=4096)
 def _rule_for(args: str):
+    """The first rule `args` matches, or None. Cached: the same few hundred
+    command lines are matched several times per sample, and again every
+    second while the System tab streams."""
     exe = exe_token(args)
-    for rule in JUNK_RULES + LEFTOVER_RULES:
-        if re.search(rule.exe, exe) and (not rule.flag
-                                         or re.search(rule.flag, args)):
+    for rule, exe_re, flag_re in _COMPILED_RULES:
+        if exe_re.search(exe) and (flag_re is None or flag_re.search(args)):
             return rule
     return None
 
@@ -198,12 +207,14 @@ def _children_map(table) -> dict:
     return kids
 
 
-def tree_pids(root: int, table) -> set:
+def tree_pids(root: int, table, kids=None) -> set:
     """`root` and every descendant present in `table` (breadth-first, cycle
     safe). A leftover row is a whole tree: a headless Chrome's cost lives in
     its GPU helper, and killing the root without the helpers leaves them
-    burning."""
-    kids = _children_map(table)
+    burning. Pass `kids` (_children_map(table)) when walking many trees of
+    one table, so the map is built once rather than per walk."""
+    if kids is None:
+        kids = _children_map(table)
     seen, stack = set(), [root]
     while stack:
         pid = stack.pop()
@@ -214,13 +225,13 @@ def tree_pids(root: int, table) -> set:
     return seen
 
 
-def tree_cpu(root: int, table) -> float:
-    return round(sum(table[pid].cpu for pid in tree_pids(root, table)), 1)
+def tree_cpu(root: int, table, kids=None) -> float:
+    return round(sum(table[pid].cpu for pid in tree_pids(root, table, kids)), 1)
 
 
-def tree_mem_mb(root: int, table) -> int:
+def tree_mem_mb(root: int, table, kids=None) -> int:
     return round(sum(table[pid].rss_kb
-                     for pid in tree_pids(root, table)) / 1024)
+                     for pid in tree_pids(root, table, kids)) / 1024)
 
 
 def parse_token(token: str):
@@ -346,7 +357,7 @@ def _fold_cores(cores: list) -> list:
 
 # --- the display-ready payload ---------------------------------------------
 
-def _session_pids(procs, table) -> set:
+def _session_pids(procs, table, kids=None) -> set:
     """Every pid that is a claude/codex process OR a descendant of one — a
     session's whole tree (MCP servers, shells, helpers) is off the kill path
     and out of the leftover/idle buckets, which per-process classify() cannot
@@ -354,7 +365,7 @@ def _session_pids(procs, table) -> set:
     out: set = set()
     for proc in procs:
         if is_session_exe(proc.args):
-            out |= tree_pids(proc.pid, table)
+            out |= tree_pids(proc.pid, table, kids)
     return out
 
 
@@ -368,7 +379,8 @@ def build_view(procs, cores, mem, load, prev_cpu, now, my_uid, own_pids,
     same trend chart. mem_history is optional only so older callers that
     predate the memory trend keep working; the runner always supplies it."""
     table = {p.pid: p for p in procs}
-    sessions = _session_pids(procs, table)
+    kids = _children_map(table)
+    sessions = _session_pids(procs, table, kids)
 
     kinds = {}
     for proc in procs:
@@ -392,7 +404,7 @@ def build_view(procs, cores, mem, load, prev_cpu, now, my_uid, own_pids,
     watch_members: set = set()
     for proc in procs:
         if kinds[proc.pid] == "watch":
-            watch_members |= tree_pids(proc.pid, table)
+            watch_members |= tree_pids(proc.pid, table, kids)
     for pid in watch_members:
         if kinds.get(pid) not in ("session", "system", "self"):
             kinds[pid] = "watch"
@@ -404,9 +416,9 @@ def build_view(procs, cores, mem, load, prev_cpu, now, my_uid, own_pids,
     for proc in procs:
         if kinds[proc.pid] not in ("junk", "idle"):
             continue
-        tree = tree_pids(proc.pid, table)
+        tree = tree_pids(proc.pid, table, kids)
         leftover_members |= tree
-        cpu = tree_cpu(proc.pid, table)
+        cpu = tree_cpu(proc.pid, table, kids)
         burning = kinds[proc.pid] == "junk" and cpu >= hot
         cpu_text = f"{int(cpu)}%" if cpu >= 1 else "idle"
         # Auto-kill must never take a tree that shelters a live session or
@@ -433,7 +445,7 @@ def build_view(procs, cores, mem, load, prev_cpu, now, my_uid, own_pids,
             "meta": f"{format_age(proc.elapsed)} · {cpu_text}",
             "burning": burning,
             "cores": round(cpu / 100, 1),
-            "mem": tree_mem_mb(proc.pid, table),
+            "mem": tree_mem_mb(proc.pid, table, kids),
             "age": proc.elapsed,
             "autokillSafe": autokill_safe,
         })

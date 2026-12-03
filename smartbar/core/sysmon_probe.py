@@ -8,10 +8,12 @@ on an arbitrary OS. The PARSERS, though, are pure and are tested against real
 captured `ps`/`vm_stat` output; only the thin live-sampling wrappers need a
 real host. Per-process CPU% is a delta of cumulative CPU time between two
 snapshots (there is no per-interval CPU column in `ps`), which is why
-`sample()` takes two `ps` reads a short wall-time apart.
+`sample()` takes two `ps` reads a short wall-time apart — and why a steady
+stream keeps a `Sampler`, which diffs each read against the one before.
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -56,11 +58,14 @@ def etime_seconds(text: str) -> int:
     return days * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
 
 
+@functools.lru_cache(maxsize=4096)
 def parse_lstart(text: str) -> int:
     """Process start epoch from ps lstart ("Sun Aug  2 16:19:43 2026"), or 0.
 
     lstart is LOCAL time, so this uses mktime; callers only ever DIFF two of
-    these or use them to detect PID reuse, never as an absolute wall clock."""
+    these or use them to detect PID reuse, never as an absolute wall clock.
+    Cached: a process's start string never changes, and strptime was a fifth
+    of each `ps` parse."""
     normalized = " ".join(text.split())
     try:
         return int(time.mktime(time.strptime(normalized, "%a %b %d %H:%M:%S %Y")))
@@ -140,6 +145,27 @@ def parse_vm_stat(text: str, total_bytes: int) -> dict:
 # --- macOS per-core CPU via Mach (ctypes; freed with vm_deallocate) ---------
 
 _PROCESSOR_CPU_LOAD_INFO = 2   # ticks per core: user, system, idle, nice
+_libc_handle = None
+
+
+def _libc():
+    """The process's own libSystem symbols, loaded and typed once. Rebuilding
+    the handle (and running find_library) on every call was a measurable part
+    of each short-lived sampler run."""
+    global _libc_handle
+    if _libc_handle is None:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.mach_host_self.restype = ctypes.c_uint
+        libc.host_processor_info.argtypes = [
+            ctypes.c_uint, ctypes.c_int, ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_int)),
+            ctypes.POINTER(ctypes.c_uint)]
+        libc.host_processor_info.restype = ctypes.c_int
+        libc.vm_deallocate.argtypes = [ctypes.c_uint, ctypes.c_void_p,
+                                       ctypes.c_ulong]
+        _libc_handle = libc
+    return _libc_handle
 
 
 def core_ticks():
@@ -148,16 +174,7 @@ def core_ticks():
     if sys.platform != "darwin":
         return None
     import ctypes
-    import ctypes.util
-    libc = ctypes.CDLL(ctypes.util.find_library("c"))
-    libc.mach_host_self.restype = ctypes.c_uint
-    libc.host_processor_info.argtypes = [
-        ctypes.c_uint, ctypes.c_int, ctypes.POINTER(ctypes.c_uint),
-        ctypes.POINTER(ctypes.POINTER(ctypes.c_int)),
-        ctypes.POINTER(ctypes.c_uint)]
-    libc.host_processor_info.restype = ctypes.c_int
-    libc.vm_deallocate.argtypes = [ctypes.c_uint, ctypes.c_void_p,
-                                   ctypes.c_ulong]
+    libc = _libc()
     ncpu = ctypes.c_uint(0)
     info = ctypes.POINTER(ctypes.c_int)()
     count = ctypes.c_uint(0)
@@ -208,11 +225,9 @@ def _memsize() -> int:
     if sys.platform == "darwin":
         try:
             import ctypes
-            import ctypes.util
-            libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
             value = ctypes.c_uint64(0)
             size = ctypes.c_size_t(ctypes.sizeof(value))
-            rc = libc.sysctlbyname(b"hw.memsize", ctypes.byref(value),
+            rc = _libc().sysctlbyname(b"hw.memsize", ctypes.byref(value),
                                    ctypes.byref(size), None, 0)
             if rc == 0 and value.value:
                 return int(value.value)
@@ -303,52 +318,77 @@ def _linux_mem() -> dict:
             "pct": round(100.0 * used / total, 1) if total else 0.0}
 
 
-def sample(interval: float = 0.5, my_uid: int = None) -> tuple:
-    """One (procs, cores, mem, load) sample for the current platform.
+def _has_ps_columns() -> bool:
+    """macOS and Linux have `ps` with the cumulative-time column a CPU% delta
+    needs; everything else (Windows) gets the honest downgrade."""
+    return sys.platform == "darwin" or sys.platform.startswith("linux")
 
-    Takes two `ps` reads `interval` apart so each process gets a real per-
-    interval CPU%; per-core CPU comes from a matching tick delta. The seam
-    short-circuits all of this to a fixture read (tests, --preview)."""
+
+def _reading() -> tuple:
+    """One raw machine read: (monotonic time, ps rows, core counters — Mach
+    ticks on macOS, /proc/stat text on Linux)."""
+    counters = core_ticks() if sys.platform == "darwin" else _read("/proc/stat")
+    return time.monotonic(), parse_ps(_run(_PS_ARGS)), counters
+
+
+class Sampler:
+    """Successive (procs, cores, mem, load) samples, each diffed against the
+    previous machine read. The first sample takes its own baseline `interval`
+    apart; after that a steady stream costs one `ps` per tick and no sleep —
+    the live System tab used to run two `ps` and a 0.5 s sleep every second."""
+
+    def __init__(self):
+        self._last = None
+
+    def sample(self, interval: float = 0.5, my_uid: int = None) -> tuple:
+        seamed = _seam()
+        if seamed is not None:
+            return seamed
+        if not _has_ps_columns():
+            # Windows / anything else: a process list with no per-core CPU and
+            # no per-process CPU delta (no cheap cumulative-time column). The
+            # tab still lists and can kill leftovers.
+            if my_uid is None:
+                my_uid = os.getuid() if hasattr(os, "getuid") else -1
+            return _fallback_procs(my_uid), [], {"totalBytes": 0, "usedBytes": 0,
+                                                  "pct": 0.0}, (0, 0, 0)
+        before = self._last
+        if before is None:
+            before = _reading()
+            time.sleep(interval)
+        after = self._last = _reading()
+        # Divide by the MEASURED time between the two reads, not the nominal
+        # interval: the ps scans themselves take tens of milliseconds.
+        wall = after[0] - before[0]
+        procs = _procs_from(before[1], after[1], wall or interval or 0.5)
+        if sys.platform == "darwin":
+            ticks1, ticks2 = before[2], after[2]
+            cores = core_busy(ticks1, ticks2) if ticks1 and ticks2 else []
+            mem = parse_vm_stat(_run(["vm_stat"]), _memsize())
+        else:
+            cores = _linux_core_busy(before[2], after[2])
+            mem = _linux_mem()
+        return procs, cores, mem, os.getloadavg()
+
+
+def sample(interval: float = 0.5, my_uid: int = None) -> tuple:
+    """One (procs, cores, mem, load) sample: two `ps` reads `interval` apart,
+    so each process gets a real per-interval CPU%, with per-core CPU from a
+    matching tick delta. The seam short-circuits all of this to a fixture
+    read (tests, --preview)."""
+    return Sampler().sample(interval, my_uid)
+
+
+def process_table() -> list:
+    """The process list from ONE `ps` read, every cpu% 0 — what the kill
+    guards need (identities and trees, not load)."""
     seamed = _seam()
     if seamed is not None:
-        return seamed
-    if my_uid is None:
-        my_uid = os.getuid() if hasattr(os, "getuid") else -1
-
-    if sys.platform == "darwin":
-        t0 = time.monotonic()
-        rows1 = parse_ps(_run(_PS_ARGS))
-        ticks1 = core_ticks()
-        time.sleep(interval)
-        rows2 = parse_ps(_run(_PS_ARGS))
-        ticks2 = core_ticks()
-        # Divide by the MEASURED wall time: the two ps scans themselves take
-        # tens of milliseconds, and dividing by the nominal interval
-        # inflated every cpu% by their share.
-        wall = time.monotonic() - t0
-        procs = _procs_from(rows1, rows2, wall or interval or 0.5)
-        cores = core_busy(ticks1, ticks2) if ticks1 and ticks2 else []
-        mem = parse_vm_stat(_run(["vm_stat"]), _memsize())
-        load = os.getloadavg()
-        return procs, cores, mem, load
-
-    if sys.platform.startswith("linux"):
-        t0 = time.monotonic()
-        stat1 = _read("/proc/stat")
-        rows1 = parse_ps(_run(_PS_ARGS))
-        time.sleep(interval)
-        stat2 = _read("/proc/stat")
-        rows2 = parse_ps(_run(_PS_ARGS))
-        wall = time.monotonic() - t0
-        procs = _procs_from(rows1, rows2, wall or interval or 0.5)
-        cores = _linux_core_busy(stat1, stat2)
-        return procs, cores, _linux_mem(), os.getloadavg()
-
-    # Windows / anything else: an honest downgrade — a process list with
-    # memory but no per-core CPU and no per-process CPU delta (no cheap
-    # cumulative-time column). The tab still lists and can kill leftovers.
-    return _fallback_procs(my_uid), [], {"totalBytes": 0, "usedBytes": 0,
-                                          "pct": 0.0}, (0, 0, 0)
+        return seamed[0]
+    if not _has_ps_columns():
+        return _fallback_procs(os.getuid() if hasattr(os, "getuid") else -1)
+    rows = parse_ps(_run(_PS_ARGS))
+    return _procs_from(rows, rows, 1.0)
 
 
 def _fallback_procs(my_uid: int) -> list:

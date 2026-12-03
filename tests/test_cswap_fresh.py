@@ -24,7 +24,13 @@ class Env(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.saved = {name: os.environ.pop(name, None)
-                      for name in ("SMARTBAR_CSWAP", "SMARTBAR_CSWAP_PYTHON")}
+                      for name in ("SMARTBAR_CSWAP", "SMARTBAR_CSWAP_PYTHON",
+                                   "HOME", "USERPROFILE")}
+        # A throwaway home: venv_python()'s last resort probes the real
+        # ~/.local tool venvs, so a machine with claude-swap installed
+        # failed every "no interpreter" case. Both variables, because
+        # expanduser() reads HOME on POSIX and USERPROFILE on Windows.
+        os.environ["HOME"] = os.environ["USERPROFILE"] = self.tmp.name
         cswap._combined_unsupported = False  # reset the per-process latch
 
     def tearDown(self):
@@ -89,38 +95,19 @@ class TestVenvPythonWindows(Env):
     """Windows has no launcher text to parse — cswap.exe is a PE stub — so
     venv_python() probes the well-known pipx/uv tool-venv layouts instead.
 
-    These fake HOME *and* USERPROFILE so the "~/.local/..." candidates
-    resolve inside a throwaway tempdir rather than the real user profile,
-    and fake sys.platform the way tests/test_presence.py's
-    TestPlatformInTheLabel's setUp/tearDown already does. Both env vars
-    matter: os.path.expanduser() is bound to whatever
-    path module the REAL host OS provides, not the faked sys.platform --
-    posixpath (reads HOME) when this suite runs on macOS/Linux, ntpath
-    (reads USERPROFILE, never HOME) when it actually runs on Windows CI.
-    Faking only HOME made these pass here for the wrong reason: on real
-    Windows expanduser() would silently ignore it and resolve against the
-    CI box's real profile instead of the planted tempdir.
+    Env already points HOME *and* USERPROFILE at a throwaway tempdir, so
+    the "~/.local/..." candidates resolve there rather than in the real
+    user profile; this fakes sys.platform on top, the way
+    tests/test_presence.py's TestPlatformInTheLabel does.
     """
 
     def setUp(self):
         super().setUp()
         self.saved_platform = cswap.sys.platform
         cswap.sys.platform = "win32"
-        self.saved_home = os.environ.get("HOME")
-        self.saved_userprofile = os.environ.get("USERPROFILE")
-        os.environ["HOME"] = self.tmp.name
-        os.environ["USERPROFILE"] = self.tmp.name
 
     def tearDown(self):
         cswap.sys.platform = self.saved_platform
-        if self.saved_home is None:
-            os.environ.pop("HOME", None)
-        else:
-            os.environ["HOME"] = self.saved_home
-        if self.saved_userprofile is None:
-            os.environ.pop("USERPROFILE", None)
-        else:
-            os.environ["USERPROFILE"] = self.saved_userprofile
         super().tearDown()
 
     def plant(self, *parts):

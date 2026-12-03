@@ -21,7 +21,6 @@ import json
 import os
 import signal
 import sys
-import tempfile
 import time
 from datetime import datetime
 
@@ -46,31 +45,11 @@ def _lock_file() -> str:
 
 
 def load_state() -> dict:
-    try:
-        with open(_state_file()) as handle:
-            return json.load(handle)
-    except (OSError, ValueError):
-        return {}
+    return portable.read_json_dict(_state_file()) or {}
 
 
 def save_state(state: dict) -> None:
-    path = _state_file()
-    directory = os.path.dirname(path) or "."
-    os.makedirs(directory, exist_ok=True)
-    # A per-call temp name: a fixed "<path>.tmp" let two overlapping ticks
-    # (the timer and a kill's refresh) write the same file — one os.replace
-    # then raised or promoted the other's half-written state.
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".sysmon-state-")
-    try:
-        with os.fdopen(fd, "w") as handle:
-            json.dump(state, handle)
-        os.replace(tmp, path)   # atomic: a reader never sees half
-    except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    portable.write_json_atomic(_state_file(), state)
 
 
 # --- helpers ---------------------------------------------------------------
@@ -91,16 +70,16 @@ def _own_pids() -> set:
 
 
 def _current_table() -> dict:
-    procs, *_ = sysmon_probe.sample(interval=0.0)
-    return {proc.pid: proc for proc in procs}
+    return {proc.pid: proc for proc in sysmon_probe.process_table()}
 
 
-def _build(side_effects: bool):
+def _build(side_effects: bool, sampler=None):
     """(view, alerts, autokilled). With side_effects, also append history,
-    run auto-kill and persist state; without, read-only (the live stream)."""
+    run auto-kill and persist state; without, read-only (the live stream).
+    A `sampler` kept across calls diffs against its previous read."""
     # A short window is enough to read per-process CPU%; the 60 s cadence is
     # the runner's schedule, not this in-tick sample's width.
-    procs, cores, mem, load = sysmon_probe.sample(interval=0.5)
+    procs, cores, mem, load = (sampler or sysmon_probe).sample(interval=0.5)
     # Hold a lock across the load_state → compute → save_state window (the
     # auto-kill wait alone spans up to 3 s). A kill's re-poll can spawn a
     # second background_tick while the 60 s timer's own tick is still in
@@ -109,6 +88,10 @@ def _build(side_effects: bool):
     # firstSeen entry (resetting the auto-kill grace clock). If another tick
     # holds it, degrade to a read-only build — a display payload with no side
     # effects — exactly as presence skips an overlapping beat.
+    if side_effects:
+        # portable.lock needs the directory: on a fresh cache dir the lock
+        # failed, so every tick degraded to read-only and saved nothing.
+        os.makedirs(paths.cache_dir(), exist_ok=True)
     handle = portable.lock(_lock_file()) if side_effects else None
     if side_effects and handle is None:
         side_effects = False
@@ -159,16 +142,20 @@ def _build(side_effects: bool):
             row = next((r for r in junk_rows if r["token"] == token), None)
             ok, _ = kill(token)
             if ok and row is not None:
-                autokilled.append({"name": row["name"], "cores": row["cores"],
-                                   "age": row["age"]})
+                autokilled.append({"token": token, "name": row["name"],
+                                   "cores": row["cores"], "age": row["age"]})
                 first_seen.pop(token, None)
         # The uncapped burning set, not the 8 display rows, so the
         # notification's count/cores agree with the on-screen chip.
         alerts = sysmon.alerts(view["leftovers"]["burningRows"], autokilled)
 
+        # prevCpu only matters at or above the hot threshold (classify reads
+        # it nowhere else), so keep just those — not one entry per process.
+        hot = sysmon.hot_threshold()
         save_state({"history": [list(entry) for entry in ring],
                     "memHistory": [list(entry) for entry in mem_ring],
-                    "prevCpu": {str(proc.pid): proc.cpu for proc in procs},
+                    "prevCpu": {str(proc.pid): proc.cpu for proc in procs
+                                if proc.cpu >= hot},
                     "firstSeen": first_seen})
         return view, alerts, autokilled
     finally:
@@ -203,12 +190,14 @@ def stream(out=None, interval: float = 1.0, stop=None) -> int:
     `stop()` returns True, or the 30-minute backstop trips. Display only."""
     out = out or sys.stdout
     start = time.monotonic()
+    sampler = sysmon_probe.Sampler()   # one ps per tick after the first
     while True:
+        tick = time.monotonic()
         if stop is not None and stop():
             break
-        if _parent_gone() or time.monotonic() - start > STREAM_MAX_SECONDS:
+        if _parent_gone() or tick - start > STREAM_MAX_SECONDS:
             break
-        view, _, _ = _build(side_effects=False)
+        view, _, _ = _build(side_effects=False, sampler=sampler)
         view["live"] = True
         try:
             out.write(json.dumps(view) + "\n")
@@ -216,8 +205,7 @@ def stream(out=None, interval: float = 1.0, stop=None) -> int:
         except (BrokenPipeError, ValueError):
             break   # the reader (a closed popover) went away
         if interval:
-            # The sample itself already took ~0.5 s of the cadence.
-            time.sleep(max(0.0, interval - 0.5))
+            time.sleep(max(0.0, interval - (time.monotonic() - tick)))
     return 0
 
 

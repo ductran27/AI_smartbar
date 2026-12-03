@@ -16,10 +16,9 @@ import glob
 import json
 import os
 import re
-import tempfile
 from datetime import datetime, timezone
 
-from smartbar.core import model
+from smartbar.core import model, paths, portable
 from smartbar.core.reset_countdown_format import parse_iso
 
 DEFAULT_CODEX_HOME = "~/.codex"
@@ -271,18 +270,11 @@ def rate_limits(home=None, cutoff="", now=None, plan_type=""):
 
 
 def _registry_path() -> str:
-    cache = (os.environ.get("SMARTBAR_CACHE_DIR")
-             or os.path.expanduser("~/.cache/ai-smartbar"))
-    return os.path.join(cache, "openai-accounts.json")
+    return os.path.join(paths.cache_dir(), "openai-accounts.json")
 
 
 def _load_registry() -> dict:
-    try:
-        with open(_registry_path(), encoding="utf-8") as handle:
-            reg = json.load(handle)
-        return reg if isinstance(reg, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return portable.read_json_dict(_registry_path()) or {}
 
 
 def _save_registry(reg: dict) -> None:
@@ -293,23 +285,7 @@ def _save_registry(reg: dict) -> None:
     of remembered accounts. Raises OSError; callers decide whether that is
     fatal (a removal) or ignorable (a routine sync on a read-only cache).
     """
-    path = _registry_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    # mkstemp, not a pid-keyed name: two threads of ONE process (the UI
-    # thread's sync and a removal worker) shared the same tmp path and one
-    # os.replace could promote the other's half-written file.
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path),
-                               prefix=".openai-accounts-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(reg, sort_keys=True))
-        os.replace(tmp, path)
-    except OSError:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        raise
+    portable.write_json_atomic(_registry_path(), reg, sort_keys=True)
 
 
 def remove_account(email: str) -> None:

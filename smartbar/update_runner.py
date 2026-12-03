@@ -24,7 +24,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import signal
 import time
 import urllib.request
@@ -60,38 +59,16 @@ log = logging.getLogger("ai-smartbar-update")
 
 
 def load_state() -> dict:
-    try:
-        with open(STATE_FILE, encoding="utf-8") as handle:
-            state = json.load(handle)
-        if isinstance(state, dict):
-            state.setdefault("failures", {})
-            return state
-    except (OSError, ValueError):
-        pass
-    return {"failures": {}}
+    state = portable.read_json_dict(STATE_FILE) or {}
+    state.setdefault("failures", {})
+    return state
 
 
 def save_state(state: dict) -> None:
-    fd, tmp = tempfile.mkstemp(dir=CACHE_DIR, prefix=".update-state-")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(state, handle, indent=1)
-        for attempt in range(3):
-            try:
-                os.replace(tmp, STATE_FILE)
-                break
-            except PermissionError:
-                # Windows: a tray holding the state file open blocks the
-                # swap; a short retry beats silently keeping stale state.
-                if attempt == 2:
-                    raise
-                time.sleep(0.2)
+        portable.write_json_atomic(STATE_FILE, state, indent=1)
     except OSError:
         log.exception("could not persist state")
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
 
 
 def pending_for_ui():
@@ -656,8 +633,7 @@ def check_now():
 def run_once(*, reset: bool = False, force: bool = False,
              check_only: bool = False) -> int:
     os.makedirs(CACHE_DIR, exist_ok=True)
-    logging.basicConfig(filename=LOG_FILE, level=logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s")
+    portable.setup_log(LOG_FILE)
     if not update.enabled():
         log.info("updates disabled (SMARTBAR_UPDATE=off)")
         return 0

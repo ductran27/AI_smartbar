@@ -20,7 +20,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 from datetime import datetime, timezone
 
 from smartbar.core import branding, cswap, paths, portable, warmup
@@ -217,17 +216,10 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
-    fd, tmp = tempfile.mkstemp(dir=CACHE_DIR, prefix=".warmup-state-")
     try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(state, f)
-        os.replace(tmp, STATE_FILE)
+        portable.write_json_atomic(STATE_FILE, state)
     except OSError:
         log.exception("could not persist state")
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
 
 
 def notify_failure(title: str, body: str) -> None:
@@ -344,8 +336,7 @@ def ping(account_number: int, claude: str) -> tuple[bool, str]:
 
 def run_once() -> int:
     os.makedirs(CACHE_DIR, exist_ok=True)
-    logging.basicConfig(filename=LOG_FILE, level=logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s")
+    portable.setup_log(LOG_FILE)
     # Bound to a local for the rest of the run on purpose: dropping the last
     # reference to the handle releases the lock (see core.portable.lock).
     lock = portable.lock(LOCK_FILE)

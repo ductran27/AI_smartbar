@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """AI_smartbar launcher: OS dispatch, plus --once headless mode."""
 import argparse
+import json
 import os
 import sys
 
@@ -182,11 +183,6 @@ def print_config(fmt: str) -> int:
     return 0
 
 
-def _device_config() -> dict:
-    """This device's config.env, or {} — never raises, never prints."""
-    return _config_env_settings()
-
-
 def print_update_interval(fmt: str) -> int:
     """How often this device should check, for the installers' timers.
 
@@ -198,7 +194,7 @@ def print_update_interval(fmt: str) -> int:
     """
     from smartbar.core import update
     seconds = update.check_interval(
-        fallback=_device_config().get("SMARTBAR_UPDATE_INTERVAL", ""))
+        fallback=_config_env_settings().get("SMARTBAR_UPDATE_INTERVAL", ""))
     if fmt == "cron":
         print(update.cron_spec(seconds))
     elif fmt == "minutes":
@@ -350,11 +346,10 @@ def main() -> int:
     if args.update_interval is not None:
         return print_update_interval(args.update_interval)
     if args.check_update and args.json:
-        import json as json_mod
         from smartbar.update_runner import check_now
         outcome = check_now()
-        print(json_mod.dumps({"label": outcome.label, "title": outcome.title,
-                              "body": outcome.body, "found": outcome.found}))
+        print(json.dumps({"label": outcome.label, "title": outcome.title,
+                          "body": outcome.body, "found": outcome.found}))
         return 0
     if args.once:
         return once()
@@ -377,20 +372,17 @@ def main() -> int:
         return presence_once(leave=args.presence_leave,
                              report=args.presence_status)
     if args.plans:
-        import json as _json
         from smartbar.core import plan
-        print(_json.dumps({"plans": plan.plans_by_account()}))
+        print(json.dumps({"plans": plan.plans_by_account()}))
         return 0
     if args.openai:
-        import json as _json
         from smartbar.core import codex
-        print(_json.dumps(codex.payload()))
+        print(json.dumps(codex.payload()))
         return 0
     if args.remove_account is not None:
-        import json as _json
         from smartbar.core import account_removal
         ok, error = account_removal.remove(args.remove_account)
-        print(_json.dumps({"ok": ok, "error": error}))
+        print(json.dumps({"ok": ok, "error": error}))
         return 0 if ok else 1
     if args.sysmon:
         # SMARTBAR_SYSMON=off means OFF here too, not just in the painted
@@ -398,27 +390,25 @@ def main() -> int:
         # deliberately not a SystemPayload — Swift's decode returns nil and
         # the System tab disappears, with no Swift-side knowledge of the
         # env var (the parity rule).
-        import json as _json
         from smartbar import sysmon_runner
         from smartbar.core import sysmon as sysmon_core
         if not sysmon_core.enabled():
             if not args.stream:
-                print(_json.dumps({"disabled": True}))
+                print(json.dumps({"disabled": True}))
             return 0
         if args.stream:
             return sysmon_runner.stream()
-        print(_json.dumps(sysmon_runner.background_tick()))
+        print(json.dumps(sysmon_runner.background_tick()))
         return 0
     if args.kill is not None:
-        import json as _json
         from smartbar import sysmon_runner
         from smartbar.core import sysmon as sysmon_core
         if not sysmon_core.enabled():
-            print(_json.dumps({"ok": False, "error":
+            print(json.dumps({"ok": False, "error":
                                "System tab is off (SMARTBAR_SYSMON=off)"}))
             return 1
         ok, error = sysmon_runner.kill(args.kill)
-        print(_json.dumps({"ok": ok, "error": error}))
+        print(json.dumps({"ok": ok, "error": error}))
         return 0 if ok else 1
     if sys.platform == "darwin":
         from smartbar.macos.menubar import main as ui_main

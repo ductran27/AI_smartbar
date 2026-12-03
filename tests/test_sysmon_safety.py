@@ -334,10 +334,16 @@ class TestProbeCorrectness(unittest.TestCase):
 
 
 class TestStreamCadence(unittest.TestCase):
-    def test_one_line_per_interval_including_sample_width(self):
+    def test_one_line_per_interval_including_the_tick_cost(self):
+        # The sleep subtracts what the tick itself took (sample + build), so
+        # a line lands once per interval however long the sample ran.
         sleeps = []
+        # monotonic(): stream start, tick start, tick end, next tick start.
+        clock = mock.Mock(side_effect=[0.0, 0.0, 0.4, 1.0])
         with mock.patch.object(sysmon_runner, "_build",
-                               lambda side_effects: ({"cpu": {}}, [], [])), \
+                               lambda side_effects, sampler=None:
+                               ({"cpu": {}}, [], [])), \
+             mock.patch.object(sysmon_runner.time, "monotonic", clock), \
              mock.patch.object(sysmon_runner.time, "sleep", sleeps.append):
             calls = {"n": 0}
 
@@ -345,7 +351,9 @@ class TestStreamCadence(unittest.TestCase):
                 calls["n"] += 1
                 return calls["n"] > 1
             sysmon_runner.stream(out=mock.Mock(), interval=1.0, stop=stop)
-        self.assertEqual(sleeps, [0.5], "sleep must subtract the 0.5s sample")
+        self.assertEqual(len(sleeps), 1)
+        self.assertAlmostEqual(sleeps[0], 0.6,
+                               msg="sleep must subtract the tick's own cost")
 
 
 if __name__ == "__main__":
