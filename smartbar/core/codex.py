@@ -18,7 +18,7 @@ import os
 import re
 from datetime import datetime, timezone
 
-from smartbar.core import model, paths, portable
+from smartbar.core import model, portable
 from smartbar.core.reset_countdown_format import parse_iso
 
 DEFAULT_CODEX_HOME = "~/.codex"
@@ -270,7 +270,11 @@ def rate_limits(home=None, cutoff="", now=None, plan_type=""):
 
 
 def _registry_path() -> str:
-    return os.path.join(paths.cache_dir(), "openai-accounts.json")
+    # Not paths.cache_dir(): on Windows that is %LOCALAPPDATA%, and moving
+    # the file there would forget every remembered ChatGPT account.
+    cache = (os.environ.get("SMARTBAR_CACHE_DIR")
+             or os.path.expanduser("~/.cache/ai-smartbar"))
+    return os.path.join(cache, "openai-accounts.json")
 
 
 def _load_registry() -> dict:

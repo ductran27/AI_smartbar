@@ -10,8 +10,9 @@ import Foundation
 
 enum Launcher {
     /// Longest a launcher call may run. The slowest real one is
-    /// `--check-update`'s git fetch; anything past this is a hang.
-    static let timeoutSeconds: TimeInterval = 120
+    /// `--check-update`: a git fetch that update_git.py itself gives up on
+    /// after 180 s, plus a few quick local git calls.
+    static let timeoutSeconds: TimeInterval = 240
 
     /// A file in the app's cache directory — mirror of
     /// smartbar/core/paths.cache_dir (SMARTBAR_CACHE_DIR, else

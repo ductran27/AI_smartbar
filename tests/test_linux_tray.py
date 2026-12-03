@@ -359,6 +359,17 @@ class TestSetIconFlip(GuiStubbedTestCase):
         self.assertEqual(render.call_count, 1)
         self.assertEqual(tray.indicator.set_icon_full.call_count, 1)
 
+    def test_a_failed_repaint_is_retried_with_the_same_states(self):
+        mod = _reimport("smartbar.linux.tray")
+        tray = _bare_tray(mod)
+        with mock.patch.object(mod, "render_pills",
+                               side_effect=[OSError("disk full"), None]) as render:
+            with self.assertRaises(OSError):
+                mod.Tray.set_icon(tray, [(0.5, "green")], False)
+            mod.Tray.set_icon(tray, [(0.5, "green")], False)
+        self.assertEqual(render.call_count, 2)
+        self.assertEqual(tray.indicator.set_icon_full.call_count, 1)
+
     def test_forwards_states_and_update_pending_to_render_pills(self):
         mod = _reimport("smartbar.linux.tray")
         tray = _bare_tray(mod)

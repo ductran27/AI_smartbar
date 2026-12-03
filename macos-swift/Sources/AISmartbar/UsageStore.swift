@@ -29,6 +29,7 @@ final class UsageStore: ObservableObject {
 
     private var timer: Timer?
     private var timerInterval: TimeInterval = 0
+    private var clock: Timer?
     private var fired: [String: String] = [:]  // "acct-metricKey" -> resetsAt at fire time
     private var fetchGeneration = 0  // stamps fetches so superseded results are dropped
     private var lastAttempt: Date?   // throttles stacked refresh triggers
@@ -102,6 +103,15 @@ final class UsageStore: ObservableObject {
 
     init() {
         rescheduleTimer(interval: baseInterval)
+        // The menu-bar label's reset countdown and the tooltip read the
+        // clock, but the label re-renders only when this store publishes —
+        // and an idle poll is three minutes apart. A minute tick keeps them
+        // current.
+        let clock = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.objectWillChange.send() }
+        }
+        clock.tolerance = 5
+        self.clock = clock
         // The moments the display is most likely stale: the Mac just woke,
         // or the user just opened the popover (the app becomes active).
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(

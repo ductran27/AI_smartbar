@@ -287,7 +287,6 @@ class Tray:
         key = (tuple(states), bool(update_pending))
         if key == self.icon_key:
             return
-        self.icon_key = key
         # Alternate two icon names: AppIndicator ignores a set_icon_full call
         # with the current name, so a single name would never repaint.
         self.flip = not self.flip
@@ -299,6 +298,7 @@ class Tray:
         render_pills(states, os.path.join(ICON_DIR, name + ".png"),
                      update_pending=update_pending)
         self.indicator.set_icon_full(name, "AI smartbar usage")
+        self.icon_key = key  # only once painted, so a failed write retries
 
     def set_title(self, text):
         self.indicator.set_title(text)
