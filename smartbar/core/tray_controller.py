@@ -1,22 +1,13 @@
 """Platform-neutral tray/menu-bar state machine, shared by linux/tray.py,
 windows/tray.py and macos/menubar.py.
 
-Why this exists: those three files were never one implementation with two
-ports. Each grew its own copy of the fetch/apply/alert/recapture/check-
-update state machine, and copies drift the moment one of them gets a fix
-the others don't. The concrete case this codebase already lived through is
-commit 4c931bd: Windows grew a scrolling viewport for an overtall popover
-in one batch, and Linux — same bug, same fix shape — got nothing, because
-nothing forced the two behaviour layers to match. That drift was in the
-popover's own paint/layout code (out of scope here — see this module's own
-"risks" in the design notes), but the failure mode is exactly the one this
-file exists to close off for the LAYER it does own: whether a stale fetch
-can overwrite a fresh snapshot, whether a check-update result sticks around
-for the right number of seconds, whether an alert fires once per threshold
-window instead of every poll, whether a switch/remove failure is reported
-instead of swallowed. Pin that state machine ONCE, here, with one set of
-tests, and the three front-ends stop being three chances for the same bug
-to happen twice more.
+Why this exists: each front-end used to carry its own copy of the
+fetch/apply/alert/recapture/check-update state machine, and copies drift
+the moment one gets a fix the others don't. This pins it ONCE, with one set
+of tests: whether a stale fetch can overwrite a fresh snapshot, whether a
+check-update result sticks around for the right number of seconds, whether
+an alert fires once per threshold window instead of every poll, whether a
+switch/remove failure is reported instead of swallowed.
 
 Toolkit-free by construction, the same discipline smartbar/paint/
 popover_draw.py already follows for the painter: this module imports
@@ -55,9 +46,7 @@ from smartbar.core.alerts import Alert, AlertManager
 from smartbar.core.recapture import RecapturePolicy
 
 # A manual check runs `git fetch`. Bounded so a stalled network leaves the row
-# saying "Check failed" rather than "Checking…" for ever. Same literal value
-# as the three front-ends define separately today (see the design notes'
-# shared_methods entry for _check_update) — kept as one named constant now.
+# saying "Check failed" rather than "Checking…" for ever.
 CHECK_TIMEOUT = 120
 # How long a manual check's outcome sits in the menu before the row reverts.
 CHECK_RESULT_SECONDS = 20
@@ -76,35 +65,19 @@ class TrayHost:
     which forgets to override one fails loudly at the call site instead of
     silently doing nothing.
 
-    Two methods here (`check_update_argv`, `schedule`) are NOT in the
-    approved host_protocol design as handed down — they were added while
-    implementing it, and are called out again in this project's report:
-    the design's own shared_methods entry for `_check_update` says the
-    only per-platform difference is "the subprocess prefix (sys.executable
-    on Windows)"; a controller that hard-codes that prefix would need an
-    `if sys.platform` check, which instruction #3 rules out, so the argv
-    itself has to come from the host. `schedule` exists for the same
-    reason on the `_checked` -> `_clear_check_result` timer: `notify`/
-    `call_on_ui_thread` are both immediate-dispatch, and nothing in the
-    approved design offers a DELAYED one, but GLib.timeout_add_seconds /
-    root.after / threading.Timer are three genuinely different primitives
-    with no shared shape beyond "run this again in N seconds" — exactly
-    the kind of divergence the design's own host_protocol pattern exists
-    to carry.
+    `check_update_argv` and `schedule` are host methods because both differ
+    per platform and the controller never branches on sys.platform: the
+    check's subprocess prefix (sys.executable on Windows), and the delayed
+    callback (GLib.timeout_add_seconds / root.after / threading.Timer).
     """
 
-    #: True for a host with a real card panel (Linux, Windows today).
-    #: False (the default) means show_panel/hide_panel/panel_visible/
-    #: refresh_panel are never called — see the "Panel/popover existence"
-    #: divergence: this is a genuine, currently-permanent three-way split,
-    #: not something the controller may paper over by assuming a panel.
+    #: True for a host with a real card panel (Linux, Windows). False (the
+    #: default) means the panel methods below are never called.
     has_panel = False
 
     def set_icon(self, states: list, update_pending: bool) -> None:
         """Repaint the tray icon from pill states plus the update-pending
-        badge. See linux/tray.py's _set_icon, windows/tray.py's _set_icon
-        for the two real implementations; macOS has none yet (a real gap,
-        not a divergence to preserve — see the design's per_platform note)."""
+        badge."""
         raise NotImplementedError
 
     def set_title(self, text: str) -> None:
@@ -128,11 +101,9 @@ class TrayHost:
         raise NotImplementedError
 
     def schedule(self, seconds: float, callback, *args) -> None:
-        """Run callback(*args) on the UI thread after `seconds`. See this
-        class's own docstring for why this exists beyond the approved
-        design: it is the delayed-dispatch counterpart to
-        call_on_ui_thread, needed by _checked's CHECK_RESULT_SECONDS
-        timer."""
+        """Run callback(*args) on the UI thread after `seconds` — the
+        delayed counterpart to call_on_ui_thread, for _checked's
+        CHECK_RESULT_SECONDS timer."""
         raise NotImplementedError
 
     def notify(self, alert: Alert, urgency: str = "critical") -> None:
@@ -141,8 +112,7 @@ class TrayHost:
         confirmation ('normal', e.g. a manual check's result) — hosts
         whose notification API has no such concept (pystray, rumps) are
         free to ignore the parameter; the controller must not assume it
-        always has an observable effect (see the design's own divergence
-        note on this)."""
+        always has an observable effect."""
         raise NotImplementedError
 
     def check_update_argv(self) -> list:
@@ -165,15 +135,8 @@ class TrayHost:
         return False
 
     def refresh_panel(self) -> None:
-        """Repaint the panel's current content in place (Popover's own
-        refresh_layout()). Not named in the approved host_protocol's panel
-        triad (show_panel/hide_panel/panel_visible) but required by
-        _apply_snapshot/_apply_error/_set_action_error's "popover.
-        refresh_layout() if visible" step in the shared_methods design —
-        added here for the same reason check_update_argv/schedule were:
-        the design named the capability's EXISTENCE (panel-having is
-        optional) without naming this particular method, and a controller
-        cannot repaint a panel it can only show/hide/query."""
+        """Repaint the panel's current content in place (the popover's
+        refresh_layout()) — what every apply does when the panel is open."""
         pass
 
 
@@ -182,9 +145,7 @@ class TrayHost:
 class TrayController:
     """Owns the generation-guarded fetch/apply state machine, alert firing,
     recapture pacing, the manual update-check flow, and the switch/remove
-    worker-thread tail — the parts the design's shared_methods section
-    measured at 88-100% identical across linux/tray.py and windows/tray.py
-    (and, for several of them, macos/menubar.py too) before this extraction.
+    worker-thread tail — everything the tray hosts share.
 
     Every method that mutates host-visible state (icon, title, menu, panel,
     notifications) is reached either directly on the UI thread (because its
@@ -194,7 +155,7 @@ class TrayController:
     invariant is what tests/test_tray_controller.py's
     TestEveryUiTouchIsMarshalled pins.
 
-    Deliberately NOT owned here, per the design's own divergence notes:
+    Deliberately NOT owned here:
       * `self.provider` / `self.confirm` (panel tab / two-step remove
         state) — these only make sense where a panel exists, and hoisting
         them into the controller's core state ahead of macOS actually
@@ -331,20 +292,32 @@ class TrayController:
             self.host.call_on_ui_thread(
                 self._apply_error, f"{type(exc).__name__}: {exc}", generation)
             return
+        self._decorate(snap)
         self.host.call_on_ui_thread(self._apply_snapshot, snap, generation)
+
+    @staticmethod
+    def _decorate(snap) -> None:
+        """Stamp device counts and plan badges onto the accounts (the menu
+        rows and the panel name accounts through model.account_label) and
+        read the ChatGPT accounts onto the snapshot's separate list. All
+        file reads — the Codex rollout scan alone froze the UI thread ~76 ms
+        cold — so it runs on the fetch worker. A failure here must never
+        cost the Claude rows: logged and skipped."""
+        try:
+            presence.apply_counts(snap, presence_client.counts())
+            plan.apply_plans(snap, plan.plans_by_account())
+            snap.openai = codex.accounts()
+        except Exception:
+            log.exception("could not add device counts, plans or ChatGPT accounts")
 
     def _apply_snapshot(self, snap, generation: int) -> None:
         """Runs on the UI thread — reached only via host.call_on_ui_thread
         from _fetch's worker, so every host touch below is safe.
 
-        Ordering pinned verbatim from the design's shared_methods entry:
-        generation guard -> counters reset -> snapshot swap -> presence/
-        plan/codex decoration -> first-snapshot presence beat -> schema-
+        Order: generation guard -> counters reset -> snapshot swap (already
+        decorated by _fetch) -> first-snapshot presence beat -> schema-
         warning log -> update_pending -> set_icon -> set_title ->
         rebuild_menu -> panel refresh (if any) -> alerts -> recapture.
-        Every platform's own _apply_snapshot did this in this order before
-        extraction; reordering here would silently change what all three
-        eventually show.
         """
         if generation != self.generation:
             return  # superseded (e.g. a pre-switch fetch landing late)
@@ -352,14 +325,6 @@ class TrayController:
         self.failures = 0
         self.last_error = ""
         self.snapshot = snap
-        # Stamp the device counts and plan badges before anything renders:
-        # the menu rows and the panel both name accounts through
-        # model.account_label.
-        presence.apply_counts(snap, presence_client.counts())
-        plan.apply_plans(snap, plan.plans_by_account())
-        # ChatGPT accounts ride the snapshot's separate list (cheap local
-        # reads, mtime-cached); a panel's OpenAI tab renders them.
-        snap.openai = codex.accounts()
         if not self.presence_started:
             # First real snapshot: announce this device now rather than
             # after a whole interval, and do it with accounts already in
@@ -422,14 +387,10 @@ class TrayController:
     # --- switch / remove worker-thread tail -------------------------------
 
     def on_switch(self, number: int, flip_active) -> None:
-        """Optimistic ACTIVE flip plus the switch's worker-thread tail —
-        the two pieces the design's shared_methods/divergences sections
-        both point at: the tail (try cswap.switch/except/call_on_ui_thread/
-        _start_fetch) is byte-identical across linux/tray.py and
-        windows/tray.py; the flip step itself is genuinely platform-bound
-        (Linux applies it synchronously from GTK's own thread today,
-        Windows must marshal because pystray dispatches account-row clicks
-        on its own worker thread — Decision D1), so it is supplied here as
+        """Optimistic ACTIVE flip plus the switch's worker-thread tail. The
+        tail (cswap switch, error hand-off, refetch) is shared; the flip's
+        repaint is host-specific (pystray dispatches account-row clicks on
+        its own worker thread, GTK on the UI thread), so it is supplied as
         `flip_active(number)` and always routed through
         host.call_on_ui_thread, which is required (see TrayHost.
         call_on_ui_thread's docstring) to work whether or not the caller
@@ -488,10 +449,8 @@ class TrayController:
         """Confirmed removal ("<provider>:<id>"): drop the card now, remove
         in the background through the ONE core function per provider, then
         refetch — the truth that resurrects the card if the removal failed.
-        Byte-identical worker-thread tail across linux/tray.py and
-        windows/tray.py per the design's shared_methods entry; macOS has no
-        removal UI today, so nothing calls this there yet, which is a gap
-        to close in front-end work, not a reason to leave it out here.
+        The Python macOS fallback has no removal UI, so only the panel
+        hosts call this.
 
         Does NOT touch a host's own `confirm` (two-step-remove) state — see
         this class's own docstring for why that field stays host-owned;

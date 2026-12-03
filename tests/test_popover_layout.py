@@ -1330,7 +1330,7 @@ class TestSystemTab(unittest.TestCase):
         built = layout.build(snap(account(active=True)), provider="system",
                              system=system_payload(), now=NOW)
         text = labels(built)
-        self.assertIn("This Mac", text)
+        self.assertIn(layout.MACHINE_TITLE, text)
         self.assertIn("Leftovers", text)
         self.assertIn("Busy", text)
         self.assertIn("Google Chrome (headless)", text)

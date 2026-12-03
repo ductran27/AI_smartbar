@@ -17,8 +17,7 @@ AppIndicator/GLib/libnotify, plus whatever stays genuinely GTK-shaped and
 therefore platform-specific: building the actual Gtk.MenuItem objects, the
 pending-menu-until-hide swap dance, the popover window itself, and the
 optimistic-switch flip's own repaint (supplied to TrayController.on_switch
-as a callable, per the design's own divergence note on why that step cannot
-be shared).
+as a callable).
 
 Also owns the open-panel hotkey's Linux half: no cross-desktop system-wide
 hotkey API exists here without a new dependency this repo doesn't carry, so
@@ -125,6 +124,7 @@ class Tray:
         self.provider = ""   # panel tab; "" auto-resolves in the layout
         self.confirm = ""    # card awaiting remove confirmation, or ""
         self.flip = False
+        self.icon_key = None   # (states, update_pending) last painted
         self.menu = None
         self.pending_menu = None  # rebuilt while open; swapped in on hide
         self.open_item = None
@@ -282,6 +282,12 @@ class Tray:
     # --- TrayHost: icon / title --------------------------------------------
 
     def set_icon(self, states, update_pending):
+        # Most polls change nothing; repainting would still write a PNG and
+        # swap the icon over D-Bus every minute for the same pixels.
+        key = (tuple(states), bool(update_pending))
+        if key == self.icon_key:
+            return
+        self.icon_key = key
         # Alternate two icon names: AppIndicator ignores a set_icon_full call
         # with the current name, so a single name would never repaint.
         self.flip = not self.flip
@@ -510,14 +516,10 @@ class Tray:
             except OSError:
                 continue
         log.error("no terminal emulator found for `cswap tui`")
-        self.controller.action_error = ("No terminal emulator found — run "
-                                        "`cswap tui` in a shell")
-        # refresh_panel() dereferences self.popover, which is legitimately
-        # None when the popover failed to build (_make_popover is "never
-        # fatal"). Every other touch of it in this file is guarded; this one
-        # was not. The error still reaches the menu fallback either way.
-        if self.has_panel:
-            self.refresh_panel()
+        # A menu callback, so already on the GTK thread. Shown in the panel
+        # when it is open, else as a notification.
+        self.controller._set_action_error(
+            "No terminal emulator found — run `cswap tui` in a shell")
 
     def _quit(self):
         """Deliberate quit: stop being counted before going away."""

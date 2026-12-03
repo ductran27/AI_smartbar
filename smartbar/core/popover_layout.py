@@ -10,6 +10,7 @@ Mirrors PopoverView.swift + AccountCardView.swift + MetricBarRow.swift.
 """
 from __future__ import annotations
 
+import sys
 from datetime import datetime, timezone
 
 from smartbar.core import model
@@ -20,6 +21,8 @@ from smartbar.core.reset_countdown_format import prefers_24_hour_clock
 NO_ACCOUNTS = ("No accounts yet — sign in to Claude Code and it will be "
                "registered automatically")
 UNREGISTERED = "Current login isn't registered — adding it automatically"
+# The System tab's vitals card names the machine it measures.
+MACHINE_TITLE = "This Mac" if sys.platform == "darwin" else "This computer"
 
 
 def pin_origin(workareas, size, margin):
@@ -572,9 +575,9 @@ def _vitals_card(shapes, s, system, top):
     shapes.append(t.Dot(inner_l + t.DOT_R, head_cy, t.DOT_R,
                         s.status_rgba(model.color(cpu["pct"]))))
     title_l = inner_l + t.DOT_R * 2 + 8
-    shapes.append(t.Label(title_l, head_cy, "This Mac", size=t.SIZE_EMAIL,
+    shapes.append(t.Label(title_l, head_cy, MACHINE_TITLE, size=t.SIZE_EMAIL,
                           bold=True, color=s.text))
-    cap_l = title_l + t.text_width("This Mac", t.SIZE_EMAIL, bold=True) + 8
+    cap_l = title_l + t.text_width(MACHINE_TITLE, t.SIZE_EMAIL, bold=True) + 8
     shapes.append(t.Label(cap_l, head_cy, system["machine"]["caption"],
                           size=t.SIZE_CAPTION, color=s.text_tertiary,
                           max_width=inner_r - cap_l))

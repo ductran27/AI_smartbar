@@ -192,6 +192,7 @@ def _bare_tray(mod, snapshot=None):
     tray.provider = ""
     tray.confirm = ""
     tray.flip = False
+    tray.icon_key = None
     tray.menu = None
     tray.pending_menu = None
     tray.open_item = None
@@ -344,10 +345,19 @@ class TestSetIconFlip(GuiStubbedTestCase):
         with mock.patch.object(mod, "render_pills"):
             mod.Tray.set_icon(tray, [], False)
             first = tray.indicator.set_icon_full.call_args.args[0]
-            mod.Tray.set_icon(tray, [], False)
+            mod.Tray.set_icon(tray, [(0.5, "green")], False)
             second = tray.indicator.set_icon_full.call_args.args[0]
         self.assertNotEqual(first, second)
         self.assertEqual({first, second}, {"state-a", "state-b"})
+
+    def test_an_unchanged_icon_is_not_repainted(self):
+        mod = _reimport("smartbar.linux.tray")
+        tray = _bare_tray(mod)
+        with mock.patch.object(mod, "render_pills") as render:
+            mod.Tray.set_icon(tray, [(0.5, "green")], False)
+            mod.Tray.set_icon(tray, [(0.5, "green")], False)
+        self.assertEqual(render.call_count, 1)
+        self.assertEqual(tray.indicator.set_icon_full.call_count, 1)
 
     def test_forwards_states_and_update_pending_to_render_pills(self):
         mod = _reimport("smartbar.linux.tray")

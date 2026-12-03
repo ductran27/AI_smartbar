@@ -618,9 +618,11 @@ class Tray:
             binary = shutil.which("cswap")
         if not binary:
             log.error("could not open the cswap TUI: cswap not found")
-            self.controller.action_error = ("cswap not found — set "
-                                            "SMARTBAR_CSWAP in config.env")
-            self.refresh_panel()
+            # pystray's menu thread: hand the error to tk's thread (the
+            # panel may also not exist — _set_action_error copes).
+            self.call_on_ui_thread(
+                self.controller._set_action_error,
+                "cswap not found — set SMARTBAR_CSWAP in config.env")
             return
         try:
             subprocess.Popen(["cmd", "/c", "start", "", binary, "tui"],
