@@ -20,6 +20,8 @@ final class AgyStatus: ObservableObject {
     @Published private(set) var isStale = false
     @Published private(set) var lastError: String?
     @Published private(set) var lastRefresh: Date?
+    @Published private(set) var switcherPath: String = ""
+    @Published private(set) var switcherSource: String = ""
     @Published var switchError: String?  // sticky until the next attempt
     @Published var removeError: String?  // sticky until the next attempt
 
@@ -53,12 +55,19 @@ final class AgyStatus: ObservableObject {
         return account.tooltip()
     }
 
-    func menuBarText(mode: String, source: String) -> String {
-        activeAccount?.menuBarLabel(mode: mode, source: source) ?? ""
+    func menuBarText(mode: String, source: String,
+                     scope: String = TrackerPreference.agyScopeWorst) -> String {
+        activeAccount?.menuBarLabel(mode: mode, source: source, scope: scope) ?? ""
     }
 
-    func menuBarStatus(source: String) -> Status? {
-        activeAccount?.menuBarLabelStatus(source: source)
+    func menuBarStatus(source: String,
+                       scope: String = TrackerPreference.agyScopeWorst) -> Status? {
+        activeAccount?.menuBarLabelStatus(source: source, scope: scope)
+    }
+
+    func worstPct(scope: String = TrackerPreference.agyScopeWorst) -> Double? {
+        guard let account = activeAccount, !account.metrics.isEmpty else { return nil }
+        return account.worstPct(scope: scope)
     }
 
     private var timer: Timer?
@@ -66,12 +75,22 @@ final class AgyStatus: ObservableObject {
     private var lastStarted: Date?
     private let alerts = GeminiAlertTracker()
     private(set) var isBackgroundMode = false
+    private(set) var menuBarScope: String = TrackerPreference.agyMenuBarScope()
+
+    func setMenuBarScope(_ scope: String) {
+        guard scope != menuBarScope else { return }
+        menuBarScope = scope
+        icon = MenuBarIcon.image(
+            for: activeAccount?.pillStates(scope: menuBarScope) ?? [])
+    }
 
     private struct FetchResult {
         let accounts: [Account]
         let stale: Bool
         let error: String
         let disabled: Bool
+        let switcher: String
+        let switcherSource: String
     }
 
     init() {
@@ -160,10 +179,12 @@ final class AgyStatus: ObservableObject {
                 if fetched.accounts != self.accounts {
                     self.accounts = fetched.accounts
                     self.icon = MenuBarIcon.image(
-                        for: self.activeAccount?.pillStates ?? [])
+                        for: self.activeAccount?.pillStates(scope: self.menuBarScope) ?? [])
                 }
                 self.isStale = fetched.stale
                 self.lastError = fetched.error.isEmpty ? nil : fetched.error
+                self.switcherPath = fetched.switcher
+                self.switcherSource = fetched.switcherSource
                 for alert in self.alerts.check(self.accounts) {
                     UsageStore.notify(title: alert.title, body: alert.body)
                 }
@@ -184,7 +205,8 @@ final class AgyStatus: ObservableObject {
             copy.active = (copy.email == email)
             return copy
         }
-        icon = MenuBarIcon.image(for: activeAccount?.pillStates ?? [])
+        icon = MenuBarIcon.image(
+            for: activeAccount?.pillStates(scope: menuBarScope) ?? [])
         generation += 1
         isRefreshing = false
         Task.detached(priority: .userInitiated) {
@@ -217,13 +239,33 @@ final class AgyStatus: ObservableObject {
         }
     }
 
+    /// Persist or clear the user-selected switcher executable in
+    /// `<cache>/agy-switcher.json` so Python (`core/agy.py`) resolves it on
+    /// macOS and CLI alike without leaking policy into Swift.
+    func saveSwitcherPath(_ path: String?) {
+        let url = Launcher.cacheFile("agy-switcher.json")
+        let fm = FileManager.default
+        if let path, !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            try? fm.createDirectory(at: url.deletingLastPathComponent(),
+                                    withIntermediateDirectories: true)
+            if let data = try? JSONSerialization.data(
+                withJSONObject: ["path": path], options: [.sortedKeys]) {
+                try? data.write(to: url, options: .atomic)
+            }
+        } else {
+            try? fm.removeItem(at: url)
+        }
+        switchError = nil
+        refresh()
+    }
+
     /// nil = helper unavailable (missing checkout, bad JSON); keep the
     /// last-good list rather than blanking the tab on a hiccup.
     nonisolated private static func fetchResult() -> FetchResult? {
         guard let raw = Launcher.json(["--agy", "--json"]) else { return nil }
         if raw["disabled"] as? Bool == true {
             return FetchResult(accounts: [], stale: false, error: "",
-                               disabled: true)
+                               disabled: true, switcher: "", switcherSource: "")
         }
         guard let rows = raw["accounts"] as? [[String: Any]] else { return nil }
         let accounts = rows.enumerated().map { index, row in
@@ -253,8 +295,11 @@ final class AgyStatus: ObservableObject {
         }
         let stale = raw["stale"] as? Bool ?? false
         let error = raw["error"] as? String ?? ""
+        let switcher = raw["switcher"] as? String ?? ""
+        let switcherSource = raw["switcherSource"] as? String ?? ""
         return FetchResult(accounts: accounts, stale: stale, error: error,
-                           disabled: false)
+                           disabled: false, switcher: switcher,
+                           switcherSource: switcherSource)
     }
 
     nonisolated private static func runSwitch(_ email: String) -> String? {

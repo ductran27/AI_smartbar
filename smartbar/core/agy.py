@@ -89,21 +89,62 @@ def _binary() -> str | None:
     return None
 
 
-def switcher_binary() -> str | None:
-    """Optional external switcher CLI from SMARTBAR_AGY_SWITCHER, or None.
+_AUTO_SWITCHERS = ("agy-swap", "agy-switch")
 
-    AI smartbar itself stays credential-free: switching Gemini/agy accounts is
-    delegated to a user-configured companion CLI implementing `list --json`,
-    `switch <email>`, and `remove <email>`.
-    """
-    raw = os.environ.get("SMARTBAR_AGY_SWITCHER", "").strip()
-    if not raw:
+
+def _switcher_config_path() -> str:
+    cache = (os.environ.get("SMARTBAR_CACHE_DIR")
+             or os.path.expanduser("~/.cache/ai-smartbar"))
+    return os.path.join(cache, "agy-switcher.json")
+
+
+def _resolve_switcher_path(raw: str) -> str | None:
+    expanded = os.path.expanduser(raw.strip())
+    if not expanded:
         return None
-    expanded = os.path.expanduser(raw)
     if os.path.sep in expanded or (os.altsep and os.altsep in expanded):
         return _reject_shell_reparse(expanded) if os.path.exists(expanded) else None
     found = shutil.which(expanded)
     return _reject_shell_reparse(found) if found else None
+
+
+def switcher_info() -> tuple[str | None, str]:
+    """Return `(resolved_binary_path, source)` for the companion switcher.
+
+    AI smartbar itself stays credential-free: switching Gemini/agy accounts is
+    delegated to a user-configured companion CLI implementing `list --json`,
+    `switch <email>`, and `remove <email>`.
+
+    Resolution order:
+      1. SMARTBAR_AGY_SWITCHER env var ("off"/"none" disables discovery).
+      2. Saved `<cache>/agy-switcher.json` (set via the in-app picker).
+      3. Conventional companion CLIs on PATH or ~/.local/bin (agy-swap, agy-switch).
+    """
+    raw = os.environ.get("SMARTBAR_AGY_SWITCHER", "").strip()
+    if raw:
+        if raw.lower() in ("off", "none", "0", "false"):
+            return None, ""
+        return _resolve_switcher_path(raw), "env"
+    cfg = portable.read_json_dict(_switcher_config_path()) or {}
+    saved = str(cfg.get("path") or "").strip()
+    if saved:
+        resolved = _resolve_switcher_path(saved)
+        if resolved:
+            return resolved, "config"
+    for name in _AUTO_SWITCHERS:
+        found = shutil.which(name)
+        if found:
+            return _reject_shell_reparse(found), "auto"
+        for suffix in ("", ".exe"):
+            candidate = os.path.expanduser(f"~/.local/bin/{name}{suffix}")
+            if os.path.exists(candidate):
+                return _reject_shell_reparse(candidate), "auto"
+    return None, ""
+
+
+def switcher_binary() -> str | None:
+    """Optional external switcher CLI path, or None when unconfigured."""
+    return switcher_info()[0]
 
 
 def parse_switcher_list(text: str) -> list[dict]:
@@ -633,6 +674,7 @@ def payload(now=None, *, fresh: bool = True) -> dict:
     first_dated = next((a for a in accts if a.fetched_at), None)
     updated_at = (active.fetched_at if active
                   else first_dated.fetched_at if first_dated else "")
+    sw_path, sw_source = switcher_info()
     return {
         "accounts": [{
             "email": account.email,
@@ -649,4 +691,6 @@ def payload(now=None, *, fresh: bool = True) -> dict:
         "updatedAt": updated_at,
         "stale": bool(err and accts),
         "error": err,
+        "switcher": sw_path or "",
+        "switcherSource": sw_source,
     }

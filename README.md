@@ -4,10 +4,10 @@
 
 # AI smartbar
 
-### Your Claude, ChatGPT &amp; Codex usage limits — always visible in your menu bar
+### Your Claude, ChatGPT / Codex &amp; Gemini usage limits — always visible in your menu bar
 
-**See how much of your Claude (and ChatGPT / Codex) usage you've already spent,
-right in the menu bar — and switch to a fresh Claude account in one click,
+**See how much of your Claude, ChatGPT / Codex, and Gemini (`agy`) usage you've already spent,
+right in the menu bar — and switch to a fresh account in one click,
 before you hit the wall.**
 
 [![Latest release](https://img.shields.io/github/v/release/ductran27/AI_smartbar?sort=semver&label=release&color=2ea043)](https://github.com/ductran27/AI_smartbar/releases)
@@ -24,7 +24,8 @@ before you hit the wall.**
 
 - 🔋 **Glanceable usage.** Twin-pill menu-bar icon fills as you spend, colour-coded green → yellow → red → purple. Read your limit without opening anything.
 - ⚡ **One-click account switch.** `Make Active` to flip your Claude account instantly. New sessions use the new account; running ones keep theirs.
-- 🤖 **Claude + ChatGPT.** Claude via [claude-swap](https://github.com/realiti4/claude-swap); ChatGPT/Codex read from Codex's own local files. Same 5-hour and weekly windows as `/usage`.
+- 🤖 **Claude + ChatGPT + Gemini.** Claude via [claude-swap](https://github.com/realiti4/claude-swap); ChatGPT/Codex from Codex's local files; Gemini &amp; 3P Claude quotas via Antigravity CLI (`agy`).
+- 🎛️ **Custom status bar &amp; trackers.** Turn off unused providers in **More options → Trackers**, pin any provider (or **Auto · most constrained**) to the menu bar, and hover for a multi-provider summary.
 - 🖥️ **Cross-platform.** Native SwiftUI on macOS 13+; the same unit-tested panel on Linux and Windows.
 - 🔒 **Local & private.** Usage from Anthropic's API (same as `/usage`) and local files. Credentials never leave your machine.
 
@@ -266,6 +267,14 @@ When you sign in with `codex login` or the ChatGPT desktop app, an **OpenAI** ta
 - Signed-out accounts are remembered and shown as read-only, with a ✕ to forget them (nothing is deleted from `~/.codex`).
 
 Disable with `SMARTBAR_OPENAI=off`.
+
+### The Gemini tab &amp; menu-bar options
+
+When [Antigravity CLI (`agy`)](https://antigravity.dev/) is signed in, a **Gemini** tab appears with live `Gemini 5h / 7d` and `Claude 5h / 7d` (3P) bars, reset countdowns, threshold notifications, and optional warmup pings.
+
+- **Account switching:** Configure a companion switcher CLI implementing `list --json`, `switch <email>`, and `remove <email>` via **More options → Gemini switcher → Choose Switcher Script…**, via `SMARTBAR_AGY_SWITCHER`, or by placing `agy-swap` / `agy-switch` on `PATH` / `~/.local/bin`. Disable discovery with `SMARTBAR_AGY_SWITCHER=off`.
+- **Trackers &amp; Status bar icon:** Toggle individual providers off in **More options → Trackers** (disabled trackers stop polling completely). Under **Status bar icon**, choose **Follow selected tab**, **Auto (most constrained)**, or pin Claude / OpenAI / Gemini — plus choose whether Gemini's status-bar icon reads **Worst of Gemini &amp; Claude**, **Gemini models**, or **Claude models (3P)**.
+- **Multi-provider hover:** Hovering the menu-bar icon shows all enabled AI providers with live countdowns when more than one is active.
 
 ### The System tab
 

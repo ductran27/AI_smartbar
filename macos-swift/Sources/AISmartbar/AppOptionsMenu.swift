@@ -21,6 +21,7 @@ struct AppOptionsMenu: View {
     @AppStorage("menuBarLabel") private var menuBarLabel = "off"
     @AppStorage("menuBarSource") private var menuBarSource = "5h"
     @AppStorage(TrackerPreference.menuBarProviderKey) private var menuBarProvider = "claude"
+    @AppStorage(TrackerPreference.agyMenuBarScopeKey) private var agyMenuBarScope = TrackerPreference.agyScopeWorst
     @AppStorage(TrackerPreference.trackClaudeKey) private var trackClaude = true
     @AppStorage(TrackerPreference.trackOpenAIKey) private var trackOpenAI = true
     @AppStorage(TrackerPreference.trackAgyKey) private var trackAgy = true
@@ -56,6 +57,7 @@ struct AppOptionsMenu: View {
             Menu {
                 Picker("Status bar provider", selection: $menuBarProvider) {
                     Text("Follow selected tab").tag(TrackerPreference.followTab)
+                    Text("Auto (most constrained)").tag(TrackerPreference.lowestQuota)
                     Text("Claude").tag("claude")
                         .disabled(!trackClaude)
                     Text("OpenAI").tag("openai")
@@ -64,8 +66,39 @@ struct AppOptionsMenu: View {
                         .disabled(!trackAgy || agy.envDisabled)
                 }
                 .pickerStyle(.inline)
+
+                if trackAgy && !agy.envDisabled {
+                    Divider()
+                    Picker("Gemini quota source", selection: $agyMenuBarScope) {
+                        Text("Worst of Gemini & Claude").tag(TrackerPreference.agyScopeWorst)
+                        Text("Gemini models").tag(TrackerPreference.agyScopeGemini)
+                        Text("Claude models (3P)").tag(TrackerPreference.agyScopeClaude)
+                    }
+                    .pickerStyle(.inline)
+                }
             } label: {
                 Label("Status bar icon", systemImage: "menubar.rectangle")
+            }
+
+            if trackAgy && !agy.envDisabled {
+                Menu {
+                    Text(geminiSwitcherLabel)
+                    Divider()
+                    Button {
+                        chooseGeminiSwitcher()
+                    } label: {
+                        Label("Choose Switcher Script…", systemImage: "folder")
+                    }
+                    if agy.switcherSource == "config" {
+                        Button(role: .destructive) {
+                            agy.saveSwitcherPath(nil)
+                        } label: {
+                            Label("Clear Switcher", systemImage: "xmark.circle")
+                        }
+                    }
+                } label: {
+                    Label("Gemini switcher", systemImage: "arrow.triangle.2.circlepath")
+                }
             }
 
             Menu {
@@ -181,6 +214,39 @@ struct AppOptionsMenu: View {
 
     private var updateCheckTitle: String {
         updates.isChecking ? "Checking for Updates…" : "Check for Updates"
+    }
+
+    private var geminiSwitcherLabel: String {
+        if !agy.switcherPath.isEmpty {
+            let name = URL(fileURLWithPath: agy.switcherPath).lastPathComponent
+            switch agy.switcherSource {
+            case "env": return "Env: \(name)"
+            case "auto": return "Auto: \(name)"
+            default: return "Script: \(name)"
+            }
+        }
+        return "Auto-discover (agy-swap / agy-switch)"
+    }
+
+    private func chooseGeminiSwitcher() {
+        let panel = NSOpenPanel()
+        panel.title = "Select Gemini / agy Switcher Executable"
+        panel.message = "Choose an executable implementing `list --json`, `switch <email>`, and `remove <email>`."
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        let localBin = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".local/bin")
+        if FileManager.default.fileExists(atPath: localBin.path) {
+            panel.directoryURL = localBin
+        }
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard FileManager.default.isExecutableFile(atPath: url.path) else {
+            agy.switchError = "Selected switcher is not executable: \(url.lastPathComponent)"
+            return
+        }
+        agy.saveSwitcherPath(url.path)
     }
 
     private func showAboutPanel() {

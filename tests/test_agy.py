@@ -372,9 +372,32 @@ class TestAgySwitcher(_AgyEnv):
         self.assertEqual(accts[1].plan, "Pro")
 
     def test_switch_account_requires_switcher(self):
-        ok, err = agy.switch_account("b@x.com")
+        with mock.patch.dict(os.environ, {"SMARTBAR_AGY_SWITCHER": "off"}):
+            ok, err = agy.switch_account("b@x.com")
         self.assertFalse(ok)
         self.assertIn("SMARTBAR_AGY_SWITCHER", err)
+
+    def test_switcher_binary_config_file_auto_discovery_and_off(self):
+        cfg_bin = Path(self.tmp.name) / "my-switcher"
+        cfg_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        cfg_bin.chmod(cfg_bin.stat().st_mode | stat.S_IXUSR)
+        Path(agy._switcher_config_path()).write_text(
+            json.dumps({"path": str(cfg_bin)}), encoding="utf-8")
+
+        with mock.patch.dict(os.environ, {"SMARTBAR_AGY_SWITCHER": ""}, clear=False):
+            self.assertEqual(agy.switcher_info(), (str(cfg_bin), "config"))
+
+        Path(agy._switcher_config_path()).unlink()
+        with mock.patch.dict(os.environ, {"SMARTBAR_AGY_SWITCHER": ""}, clear=False), \
+             mock.patch.object(agy.shutil, "which",
+                               side_effect=lambda name: "/usr/local/bin/agy-swap"
+                               if name == "agy-swap" else None):
+            self.assertEqual(agy.switcher_info(), ("/usr/local/bin/agy-swap", "auto"))
+
+        with mock.patch.dict(os.environ, {"SMARTBAR_AGY_SWITCHER": "off"}, clear=False), \
+             mock.patch.object(agy.shutil, "which",
+                               return_value="/usr/local/bin/agy-swap"):
+            self.assertEqual(agy.switcher_info(), (None, ""))
 
     def test_switch_account_invokes_switcher_and_invalidates_poll(self):
         now = datetime(2026, 7, 25, 12, 0, tzinfo=timezone.utc)

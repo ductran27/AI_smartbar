@@ -120,4 +120,98 @@ final class TrackerPreferencesTests: XCTestCase {
         let systemOnly = MenuBarIcon.composed(provider: "system", pills: nil, badged: false)
         XCTAssertTrue(systemOnly.isTemplate)
     }
+
+    func testResolveMenuBarProviderLowestQuotaPicksMostConstrainedEnabledAI() {
+        let enabled: Set<String> = ["claude", "openai", "agy", "system"]
+        XCTAssertEqual(
+            TrackerPreference.resolveMenuBarProvider(
+                selection: TrackerPreference.lowestQuota,
+                activeTab: "claude",
+                lastAITab: "claude",
+                enabled: enabled,
+                withData: ["claude", "agy"],
+                worstPctByProvider: ["claude": 42, "agy": 81]),
+            "agy")
+
+        // Disabled provider's score must be ignored even if higher.
+        XCTAssertEqual(
+            TrackerPreference.resolveMenuBarProvider(
+                selection: TrackerPreference.lowestQuota,
+                activeTab: "claude",
+                lastAITab: "claude",
+                enabled: ["claude", "system"],
+                withData: ["claude", "agy"],
+                worstPctByProvider: ["claude": 42, "agy": 95]),
+            "claude")
+    }
+
+    func testCombinedTooltipSingleVsMultipleProviders() {
+        let single = TrackerPreference.combinedTooltip(
+            primaryProvider: "agy",
+            entries: [("agy", "Gemini", "g@x.com\nGemini 5h 10% used")])
+        XCTAssertEqual(single, "g@x.com\nGemini 5h 10% used")
+
+        let multi = TrackerPreference.combinedTooltip(
+            primaryProvider: "agy",
+            entries: [
+                ("claude", "Claude", "c@x.com\n5h 20% used"),
+                ("agy", "Gemini", "g@x.com\nGemini 5h 10% used"),
+            ])
+        XCTAssertEqual(
+            multi,
+            "Gemini · g@x.com\nGemini 5h 10% used\n\nClaude · c@x.com\n5h 20% used")
+    }
+
+    func testGeminiMenuBarScopesGeminiClaudeAndWorst() {
+        let now = TimeRemaining.parseISO("2026-12-12T10:00:00Z")!
+        var acct = Account(
+            number: 1,
+            email: "g@example.com",
+            active: true,
+            ok: true,
+            status: "ok",
+            metrics: [
+                Metric(key: "gemini:5h", label: "Gemini 5h", pct: 12,
+                       resetsAt: "2026-12-12T14:20:00Z", countdown: ""),
+                Metric(key: "gemini:7d", label: "Gemini 7d", pct: 65,
+                       resetsAt: "2026-12-13T01:30:00Z", countdown: ""),
+                Metric(key: "3p:5h", label: "Claude 5h", pct: 80,
+                       resetsAt: "2026-12-12T15:00:00Z", countdown: ""),
+                Metric(key: "3p:7d", label: "Claude 7d", pct: 30,
+                       resetsAt: "2026-12-19T10:00:00Z", countdown: ""),
+            ],
+            fetchedAt: now)
+        acct.provider = "agy"
+
+        // "worst": 5h picks 3p:5h (80% -> 20% left), 7d picks gemini:7d (65% -> 35% left).
+        XCTAssertEqual(
+            acct.menuBarLabel(mode: "percentLeft", source: "5h",
+                              scope: TrackerPreference.agyScopeWorst, now: now), "20%")
+        XCTAssertEqual(
+            acct.menuBarLabelStatus(source: "5h", scope: TrackerPreference.agyScopeWorst), .low)
+        XCTAssertEqual(
+            acct.menuBarLabel(mode: "percentLeft", source: "7d",
+                              scope: TrackerPreference.agyScopeWorst, now: now), "35%")
+        XCTAssertEqual(acct.worstPct(scope: TrackerPreference.agyScopeWorst), 80, accuracy: 0.001)
+
+        // "gemini": pills are [Gemini 5h, Gemini 7d], 5h readout ignores higher 3p:5h.
+        let geminiPills = acct.pillStates(scope: TrackerPreference.agyScopeGemini)
+        XCTAssertEqual(geminiPills.count, 2)
+        XCTAssertEqual(geminiPills[0].fraction, 0.12, accuracy: 0.001)
+        XCTAssertEqual(geminiPills[1].fraction, 0.65, accuracy: 0.001)
+        XCTAssertEqual(
+            acct.menuBarLabel(mode: "percentLeft", source: "5h",
+                              scope: TrackerPreference.agyScopeGemini, now: now), "88%")
+        XCTAssertEqual(acct.worstPct(scope: TrackerPreference.agyScopeGemini), 65, accuracy: 0.001)
+
+        // "3p": pills are [Claude 5h, Claude 7d], 7d readout reads 3p:7d (30% -> 70% left).
+        let claudePills = acct.pillStates(scope: TrackerPreference.agyScopeClaude)
+        XCTAssertEqual(claudePills.count, 2)
+        XCTAssertEqual(claudePills[0].fraction, 0.80, accuracy: 0.001)
+        XCTAssertEqual(claudePills[1].fraction, 0.30, accuracy: 0.001)
+        XCTAssertEqual(
+            acct.menuBarLabel(mode: "percentLeft", source: "7d",
+                              scope: TrackerPreference.agyScopeClaude, now: now), "70%")
+        XCTAssertEqual(acct.worstPct(scope: TrackerPreference.agyScopeClaude), 80, accuracy: 0.001)
+    }
 }

@@ -25,6 +25,7 @@ struct AISmartbarApp: App {
     @AppStorage("menuBarLabel") private var menuBarLabel = "off"
     @AppStorage("menuBarSource") private var menuBarSource = "5h"
     @AppStorage(TrackerPreference.menuBarProviderKey) private var menuBarProvider = "claude"
+    @AppStorage(TrackerPreference.agyMenuBarScopeKey) private var agyMenuBarScope = TrackerPreference.agyScopeWorst
     @AppStorage(TrackerPreference.providerTabKey) private var providerTab = "claude"
     @AppStorage(TrackerPreference.lastAIProviderKey) private var lastAIProviderTab = "claude"
     @AppStorage(TrackerPreference.trackClaudeKey) private var trackClaude = true
@@ -39,15 +40,28 @@ struct AISmartbarApp: App {
         if trackAgy && !agy.envDisabled { enabled.insert("agy") }
         if trackSystem && !system.envDisabled { enabled.insert("system") }
         var withData = Set<String>()
-        if store.snapshot?.activeAccount != nil { withData.insert("claude") }
-        if openai.activeAccount != nil { withData.insert("openai") }
-        if agy.activeAccount != nil { withData.insert("agy") }
+        var worstPctByProvider: [String: Double] = [:]
+        if let acct = store.snapshot?.activeAccount {
+            withData.insert("claude")
+            if !acct.metrics.isEmpty { worstPctByProvider["claude"] = acct.worstPct }
+        }
+        if let acct = openai.activeAccount {
+            withData.insert("openai")
+            if !acct.metrics.isEmpty { worstPctByProvider["openai"] = acct.worstPct }
+        }
+        if agy.activeAccount != nil {
+            withData.insert("agy")
+            if let pct = agy.worstPct(scope: agyMenuBarScope) {
+                worstPctByProvider["agy"] = pct
+            }
+        }
         return TrackerPreference.resolveMenuBarProvider(
             selection: menuBarProvider,
             activeTab: providerTab,
             lastAITab: lastAIProviderTab,
             enabled: enabled,
-            withData: withData)
+            withData: withData,
+            worstPctByProvider: worstPctByProvider)
     }
 
     /// Relaxes background polling for enabled AI trackers that are not
@@ -57,13 +71,19 @@ struct AISmartbarApp: App {
         let claudeBG = activeProvider != "claude"
         let openaiBG = activeProvider != "openai"
         let agyBG = activeProvider != "agy"
+        let scopeChanged = agy.menuBarScope != agyMenuBarScope
         guard store.isBackgroundMode != claudeBG
             || openai.isBackgroundMode != openaiBG
-            || agy.isBackgroundMode != agyBG else { return }
+            || agy.isBackgroundMode != agyBG
+            || scopeChanged else { return }
+        let targetScope = agyMenuBarScope
         DispatchQueue.main.async {
             store.setBackgroundMode(claudeBG)
             openai.setBackgroundMode(openaiBG)
             agy.setBackgroundMode(agyBG)
+            if agy.menuBarScope != targetScope {
+                agy.setMenuBarScope(targetScope)
+            }
         }
     }
 
@@ -89,12 +109,23 @@ struct AISmartbarApp: App {
                 }
             }()
             let baseTooltip: String = {
-                switch provider {
-                case "openai": return openai.tooltipSummary
-                case "agy": return agy.tooltipSummary
-                case "system": return "AI smartbar · System monitor"
-                default: return store.tooltipSummary
+                if provider == "system" {
+                    return "AI smartbar · System monitor"
                 }
+                var entries: [(provider: String, title: String, tooltip: String)] = []
+                if trackClaude && (provider == "claude" || store.snapshot?.activeAccount != nil) {
+                    entries.append(("claude", "Claude", store.tooltipSummary))
+                }
+                if trackOpenAI && !openai.envDisabled
+                    && (provider == "openai" || openai.activeAccount != nil) {
+                    entries.append(("openai", "OpenAI", openai.tooltipSummary))
+                }
+                if trackAgy && !agy.envDisabled
+                    && (provider == "agy" || agy.activeAccount != nil) {
+                    entries.append(("agy", "Gemini", agy.tooltipSummary))
+                }
+                return TrackerPreference.combinedTooltip(
+                    primaryProvider: provider, entries: entries)
             }()
             // A waiting release badges the icon itself, so a device announces
             // an update without the user opening anything.
@@ -118,7 +149,8 @@ struct AISmartbarApp: App {
                 case "openai":
                     return openai.menuBarText(mode: menuBarLabel, source: menuBarSource)
                 case "agy":
-                    return agy.menuBarText(mode: menuBarLabel, source: menuBarSource)
+                    return agy.menuBarText(mode: menuBarLabel, source: menuBarSource,
+                                           scope: agyMenuBarScope)
                 case "system":
                     return ""
                 default:
@@ -128,7 +160,8 @@ struct AISmartbarApp: App {
             let labelStatus: Status? = {
                 switch provider {
                 case "openai": return openai.menuBarStatus(source: menuBarSource)
-                case "agy": return agy.menuBarStatus(source: menuBarSource)
+                case "agy": return agy.menuBarStatus(source: menuBarSource,
+                                                     scope: agyMenuBarScope)
                 case "system": return nil
                 default: return store.menuBarStatus(source: menuBarSource)
                 }

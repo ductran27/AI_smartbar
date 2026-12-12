@@ -324,6 +324,68 @@ struct Account: Identifiable, Equatable {
     func menuBarLabelStatus(source: String) -> Status? {
         menuBarMetric(for: source)?.status
     }
+
+    /// Scoped pill states for grouped providers (Gemini/AGY):
+    /// - `"gemini"`: the `gemini:*` windows (e.g. Gemini 5h, Gemini 7d)
+    /// - `"3p"`: the `3p:*` windows (e.g. Claude 5h, Claude 7d)
+    /// - `"worst"` (default): one pill per group (`[Gemini worst, Claude worst]`)
+    func pillStates(scope: String) -> [(fraction: Double, status: Status)] {
+        guard scope == TrackerPreference.agyScopeGemini
+           || scope == TrackerPreference.agyScopeClaude else {
+            return pillStates
+        }
+        let prefix = "\(scope):"
+        let scopedMetrics = metrics.filter { $0.key.hasPrefix(prefix) }
+        guard !scopedMetrics.isEmpty else { return pillStates }
+        return scopedMetrics.map { (min($0.pct, 100) / 100, $0.status) }
+    }
+
+    /// Resolves a menu-bar metric for grouped providers honouring `scope`:
+    /// `"gemini"` → `gemini:<source>`, `"3p"` → `3p:<source>`, `"worst"` →
+    /// highest-usage bucket ending in `:<source>` across all non-scoped groups.
+    private func menuBarMetric(for source: String, scope: String) -> Metric? {
+        if scope == TrackerPreference.agyScopeGemini
+           || scope == TrackerPreference.agyScopeClaude {
+            let keyed = "\(scope):\(source)"
+            if let match = metrics.first(where: { $0.key == keyed }) {
+                return match
+            }
+        } else if scope == TrackerPreference.agyScopeWorst {
+            let suffix = ":\(source)"
+            let matches = metrics.filter { !$0.isScoped && $0.key.hasSuffix(suffix) }
+            if let worst = matches.max(by: { $0.pct < $1.pct }) {
+                return worst
+            }
+        }
+        return menuBarMetric(for: source)
+    }
+
+    func menuBarLabel(mode: String, source: String, scope: String,
+                      now: Date = Date()) -> String {
+        if mode == "off" { return "" }
+        guard let metric = menuBarMetric(for: source, scope: scope) else { return "" }
+        switch mode {
+        case "percentLeft": return "\(max(0, 100 - metric.usedPct))%"
+        case "reset": return metric.liveCountdown(now: now)
+        default: return ""
+        }
+    }
+
+    func menuBarLabelStatus(source: String, scope: String) -> Status? {
+        menuBarMetric(for: source, scope: scope)?.status
+    }
+
+    func worstPct(scope: String) -> Double {
+        if scope == TrackerPreference.agyScopeGemini
+           || scope == TrackerPreference.agyScopeClaude {
+            let prefix = "\(scope):"
+            let matching = metrics.filter { $0.key.hasPrefix(prefix) }
+            if let maxPct = matching.map(\.pct).max() {
+                return maxPct
+            }
+        }
+        return worstPct
+    }
 }
 
 struct Snapshot: Equatable {
