@@ -5,6 +5,11 @@ import AppKit
 import SwiftUI
 
 struct AppOptionsMenu: View {
+    @EnvironmentObject private var store: UsageStore
+    @EnvironmentObject private var plans: PlanStatus
+    @EnvironmentObject private var openai: OpenAIStatus
+    @EnvironmentObject private var agy: AgyStatus
+    @EnvironmentObject private var system: SystemStatus
     @EnvironmentObject private var updates: UpdateStatus
     @Environment(\.colorScheme) private var colorScheme
 
@@ -15,6 +20,20 @@ struct AppOptionsMenu: View {
     // always wears its window's status colour — there is no tint toggle.
     @AppStorage("menuBarLabel") private var menuBarLabel = "off"
     @AppStorage("menuBarSource") private var menuBarSource = "5h"
+    @AppStorage(TrackerPreference.menuBarProviderKey) private var menuBarProvider = "claude"
+    @AppStorage(TrackerPreference.trackClaudeKey) private var trackClaude = true
+    @AppStorage(TrackerPreference.trackOpenAIKey) private var trackOpenAI = true
+    @AppStorage(TrackerPreference.trackAgyKey) private var trackAgy = true
+    @AppStorage(TrackerPreference.trackSystemKey) private var trackSystem = true
+
+    private var enabledTrackerSet: Set<String> {
+        var set = Set<String>()
+        if trackClaude { set.insert("claude") }
+        if trackOpenAI && !openai.envDisabled { set.insert("openai") }
+        if trackAgy && !agy.envDisabled { set.insert("agy") }
+        if trackSystem && !system.envDisabled { set.insert("system") }
+        return set
+    }
 
     var body: some View {
         Menu {
@@ -31,6 +50,65 @@ struct AppOptionsMenu: View {
                 Label(updateCheckTitle, systemImage: "arrow.down.circle")
             }
             .disabled(updates.isChecking || updates.isUpdating)
+
+            Divider()
+
+            Menu {
+                Picker("Status bar provider", selection: $menuBarProvider) {
+                    Text("Follow selected tab").tag(TrackerPreference.followTab)
+                    Text("Claude").tag("claude")
+                        .disabled(!trackClaude)
+                    Text("OpenAI").tag("openai")
+                        .disabled(!trackOpenAI || openai.envDisabled)
+                    Text("Gemini").tag("agy")
+                        .disabled(!trackAgy || agy.envDisabled)
+                }
+                .pickerStyle(.inline)
+            } label: {
+                Label("Status bar icon", systemImage: "menubar.rectangle")
+            }
+
+            Menu {
+                trackerToggle("Claude", id: "claude", isOn: Binding(
+                    get: { trackClaude },
+                    set: { next in
+                        guard next || TrackerPreference.canDisable(
+                            "claude", enabled: enabledTrackerSet) else { return }
+                        trackClaude = next
+                        store.setEnabled(next)
+                        plans.setEnabled(next)
+                    }
+                ), envDisabled: false)
+                trackerToggle("OpenAI", id: "openai", isOn: Binding(
+                    get: { trackOpenAI && !openai.envDisabled },
+                    set: { next in
+                        guard next || TrackerPreference.canDisable(
+                            "openai", enabled: enabledTrackerSet) else { return }
+                        trackOpenAI = next
+                        openai.setEnabled(next)
+                    }
+                ), envDisabled: openai.envDisabled)
+                trackerToggle("Gemini", id: "agy", isOn: Binding(
+                    get: { trackAgy && !agy.envDisabled },
+                    set: { next in
+                        guard next || TrackerPreference.canDisable(
+                            "agy", enabled: enabledTrackerSet) else { return }
+                        trackAgy = next
+                        agy.setEnabled(next)
+                    }
+                ), envDisabled: agy.envDisabled)
+                trackerToggle("System", id: "system", isOn: Binding(
+                    get: { trackSystem && !system.envDisabled },
+                    set: { next in
+                        guard next || TrackerPreference.canDisable(
+                            "system", enabled: enabledTrackerSet) else { return }
+                        trackSystem = next
+                        system.setEnabled(next)
+                    }
+                ), envDisabled: system.envDisabled)
+            } label: {
+                Label("Trackers", systemImage: "switch.2")
+            }
 
             Divider()
 
@@ -85,6 +163,20 @@ struct AppOptionsMenu: View {
         .buttonStyle(.plain)
         .help("More options")
         .accessibilityLabel("More options")
+    }
+
+    @ViewBuilder
+    private func trackerToggle(_ title: String, id: String,
+                               isOn: Binding<Bool>,
+                               envDisabled: Bool) -> some View {
+        if envDisabled {
+            Toggle("\(title) (disabled in config)", isOn: .constant(false))
+                .disabled(true)
+        } else {
+            Toggle(title, isOn: isOn)
+                .disabled(isOn.wrappedValue
+                          && !TrackerPreference.canDisable(id, enabled: enabledTrackerSet))
+        }
     }
 
     private var updateCheckTitle: String {

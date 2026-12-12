@@ -21,6 +21,8 @@ final class PresenceStatus: ObservableObject {
     private var terminateObserver: NSObjectProtocol?
     private var lastSnapshot: Snapshot?
     private var hasAnnounced = false
+    private var trackingEnabled: Bool =
+        TrackerPreference.isEnabled(TrackerPreference.trackClaudeKey)
 
     // nonisolated: leave() runs off the main actor (it is called from the
     // terminate notification and must not hop actors on the way out), and
@@ -61,15 +63,9 @@ final class PresenceStatus: ObservableObject {
     init() {
         reload()
         guard Self.isEnabled else { return }
-        // Only a beat rewrites the state file, and each beat re-reads it as
-        // its runner exits — so the beat timer alone keeps the counts
-        // current (and ages them out). Opening the popover re-reads too.
-        let beatTimer = Timer.scheduledTimer(withTimeInterval: Self.interval,
-                                             repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.beat() }
+        if trackingEnabled {
+            startTimer()
         }
-        beatTimer.tolerance = 30
-        self.beatTimer = beatTimer
         activationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil, queue: .main
@@ -86,6 +82,36 @@ final class PresenceStatus: ObservableObject {
         }
     }
 
+    private func startTimer() {
+        beatTimer?.invalidate()
+        // Only a beat rewrites the state file, and each beat re-reads it as
+        // its runner exits — so the beat timer alone keeps the counts
+        // current (and ages them out). Opening the popover re-reads too.
+        let timer = Timer.scheduledTimer(withTimeInterval: Self.interval,
+                                         repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.beat() }
+        }
+        timer.tolerance = 30
+        self.beatTimer = timer
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        guard enabled != trackingEnabled else { return }
+        trackingEnabled = enabled
+        if enabled {
+            guard Self.isEnabled else { return }
+            startTimer()
+            reload()
+            if lastSnapshot != nil { beat() }
+        } else {
+            beatTimer?.invalidate()
+            beatTimer = nil
+            hasAnnounced = false
+            lastSnapshot = nil
+            if !counts.isEmpty { counts = [:] }
+        }
+    }
+
     deinit {
         beatTimer?.invalidate()
         for observer in [activationObserver, terminateObserver] {
@@ -98,7 +124,7 @@ final class PresenceStatus: ObservableObject {
     func reload() {
         // Opting out hides the badges at once rather than leaving whatever
         // the last beat wrote on screen for ever.
-        guard Self.isEnabled else {
+        guard Self.isEnabled, trackingEnabled else {
             if !counts.isEmpty { counts = [:] }
             return
         }
@@ -131,13 +157,13 @@ final class PresenceStatus: ObservableObject {
     /// should appear to the others now, not in five minutes.
     func update(from snapshot: Snapshot?) {
         lastSnapshot = snapshot
-        guard !hasAnnounced, snapshot != nil, Self.isEnabled else { return }
+        guard !hasAnnounced, snapshot != nil, Self.isEnabled, trackingEnabled else { return }
         hasAnnounced = true
         beat()
     }
 
     func beat() {
-        guard Self.isEnabled else { return }
+        guard Self.isEnabled, trackingEnabled else { return }
         let active = lastSnapshot?.activeAccount?.identity ?? ""
         let identities = lastSnapshot?.accounts.map { $0.identity } ?? []
         let payload: [String: Any] = ["active": active, "accounts": identities]
@@ -154,7 +180,8 @@ final class PresenceStatus: ObservableObject {
 
     /// Withdraw on quit so the other devices stop counting this one at once.
     nonisolated func leave() {
-        guard Self.isEnabled else { return }
+        guard Self.isEnabled,
+              TrackerPreference.isEnabled(TrackerPreference.trackClaudeKey) else { return }
         Self.spawn(["--presence-leave"], stdin: Data())
     }
 

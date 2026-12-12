@@ -480,6 +480,8 @@ def accounts(now=None) -> list:
 
 def payload(now=None) -> dict:
     """The `--openai --json` body: FINAL display data, Swift maps nothing."""
+    if not enabled():
+        return {"accounts": [], "disabled": True}
     accts = accounts(now)
     entries = _load_registry().get("accounts") or {}
     return {"accounts": [{

@@ -13,6 +13,9 @@ import Foundation
 @MainActor
 final class SystemStatus: ObservableObject {
     @Published private(set) var payload: SystemPayload?
+    @Published private(set) var envDisabled = false
+    @Published private(set) var trackingEnabled: Bool =
+        TrackerPreference.isEnabled(TrackerPreference.trackSystemKey)
     @Published var actionError: String?    // sticky until the next attempt
 
     /// The background poll cadence — matches sysmon_runner's own default and
@@ -33,8 +36,28 @@ final class SystemStatus: ObservableObject {
     private var pendingKills = Set<String>()  // rows dropped, awaiting truth
 
     init() {
-        refresh()
-        schedule(every: Self.pollInterval)
+        if trackingEnabled {
+            refresh()
+            schedule(every: Self.pollInterval)
+        }
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        guard enabled != trackingEnabled else { return }
+        trackingEnabled = enabled
+        if enabled {
+            if !envDisabled {
+                schedule(every: timerInterval)
+                refresh()
+            }
+        } else {
+            timer?.invalidate()
+            timer = nil
+            stopStream()
+            generation += 1
+            payload = nil
+            actionError = nil
+        }
     }
 
     private func schedule(every interval: TimeInterval) {
@@ -53,6 +76,7 @@ final class SystemStatus: ObservableObject {
     /// `ifOlderThan` lets the popover-open path skip a spawn (each run is
     /// ~1 s of side-effecting sampling) when a poll just ran.
     func refresh(ifOlderThan maxAge: TimeInterval = 0) {
+        guard trackingEnabled, !envDisabled else { return }
         if maxAge > 0, let last = lastStarted,
            Date().timeIntervalSince(last) < maxAge { return }
         lastStarted = Date()
@@ -93,6 +117,10 @@ final class SystemStatus: ObservableObject {
                         self.schedule(every: TimeInterval(period))
                     }
                 } else if raw?["disabled"] as? Bool == true {
+                    self.envDisabled = true
+                    self.timer?.invalidate()
+                    self.timer = nil
+                    self.stopStream()
                     self.payload = nil     // the feature is off: no tab
                 }
                 self.postAlerts(from: raw)
@@ -121,6 +149,7 @@ final class SystemStatus: ObservableObject {
     /// Start the 1 s live stream (the tab became visible). The child exits on
     /// its own when this process dies; stopping it here is the clean path.
     func startStream() {
+        guard trackingEnabled, !envDisabled else { return }
         streamWanted = true
         guard streamProcess == nil,
               let process = Launcher.process(["--sysmon", "--stream"])

@@ -483,6 +483,12 @@ class TestAccounts(_CodexHome):
         self.assertEqual(acct["metrics"], [])
         self.assertEqual(acct["stateText"], "No Codex usage since this sign-in yet")
 
+    def test_payload_marks_disabled_when_smartbar_openai_is_off(self):
+        with mock.patch.dict(os.environ, {"SMARTBAR_OPENAI": "off"}):
+            body = codex.payload()
+        self.assertTrue(body.get("disabled"))
+        self.assertEqual(body["accounts"], [])
+
 
 REPO = Path(__file__).resolve().parent.parent
 

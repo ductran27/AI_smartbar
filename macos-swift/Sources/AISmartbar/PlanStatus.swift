@@ -14,9 +14,18 @@ final class PlanStatus: ObservableObject {
     static let refreshInterval: TimeInterval = 900
 
     private var timer: Timer?
+    private var trackingEnabled: Bool =
+        TrackerPreference.isEnabled(TrackerPreference.trackClaudeKey)
 
     init() {
-        refresh()
+        if trackingEnabled {
+            startTimer()
+            refresh()
+        }
+    }
+
+    private func startTimer() {
+        timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: Self.refreshInterval,
                                      repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
@@ -24,11 +33,25 @@ final class PlanStatus: ObservableObject {
         timer?.tolerance = Self.refreshInterval / 10   // lets macOS coalesce wakeups
     }
 
+    func setEnabled(_ enabled: Bool) {
+        guard enabled != trackingEnabled else { return }
+        trackingEnabled = enabled
+        if enabled {
+            startTimer()
+            refresh()
+        } else {
+            timer?.invalidate()
+            timer = nil
+            if !plans.isEmpty { plans = [:] }
+        }
+    }
+
     func refresh() {
+        guard trackingEnabled else { return }
         Task.detached(priority: .utility) {
             let fetched = Self.fetchPlans()
             await MainActor.run { [weak self] in
-                guard let self, let fetched else { return }
+                guard let self, self.trackingEnabled, let fetched else { return }
                 if fetched != self.plans { self.plans = fetched }
             }
         }

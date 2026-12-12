@@ -253,6 +253,12 @@ class TestSyncAndRegistry(_AgyEnv):
         self.assertTrue(stale["stale"])
         self.assertIn("agy timed out", stale["error"])
 
+    def test_payload_marks_disabled_when_smartbar_agy_is_off(self):
+        with mock.patch.dict(os.environ, {"SMARTBAR_AGY": "off"}):
+            body = agy.payload()
+        self.assertTrue(body.get("disabled"))
+        self.assertEqual(body["accounts"], [])
+
 
 class TestAgyLayout(unittest.TestCase):
     def test_agy_tab_renders_and_card_has_no_switch_hit(self):

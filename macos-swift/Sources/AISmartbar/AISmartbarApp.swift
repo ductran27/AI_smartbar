@@ -8,15 +8,15 @@ import SwiftUI
 @main
 struct AISmartbarApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    // Only the two stores the menu-bar label reads are observed here: an
-    // App-level @StateObject re-runs the whole scene on every publish, and
-    // the System tab's live stream publishes every second. The others are
-    // held, not watched — PopoverView observes them itself.
+    // Only the stores the menu-bar label can display are observed here: an
+    // App-level @StateObject re-runs the scene on publish, so SystemStatus
+    // (1 s live stream while open) and PlanStatus stay plain non-observed
+    // references — PopoverView observes them itself.
     @StateObject private var store = UsageStore()
     @StateObject private var updates = UpdateStatus()
+    @StateObject private var openai = OpenAIStatus()
+    @StateObject private var agy = AgyStatus()
     private let plans = PlanStatus()
-    private let openai = OpenAIStatus()
-    private let agy = AgyStatus()
     private let system = SystemStatus()
 
     // Optional menu-bar text label — off by default (see AppOptionsMenu's
@@ -24,6 +24,31 @@ struct AISmartbarApp: App {
     // to show, the source which window; both are read by model.menu_bar_label.
     @AppStorage("menuBarLabel") private var menuBarLabel = "off"
     @AppStorage("menuBarSource") private var menuBarSource = "5h"
+    @AppStorage(TrackerPreference.menuBarProviderKey) private var menuBarProvider = "claude"
+    @AppStorage(TrackerPreference.providerTabKey) private var providerTab = "claude"
+    @AppStorage(TrackerPreference.lastAIProviderKey) private var lastAIProviderTab = "claude"
+    @AppStorage(TrackerPreference.trackClaudeKey) private var trackClaude = true
+    @AppStorage(TrackerPreference.trackOpenAIKey) private var trackOpenAI = true
+    @AppStorage(TrackerPreference.trackAgyKey) private var trackAgy = true
+    @AppStorage(TrackerPreference.trackSystemKey) private var trackSystem = true
+
+    private var activeMenuBarProvider: String {
+        var enabled = Set<String>()
+        if trackClaude { enabled.insert("claude") }
+        if trackOpenAI && !openai.envDisabled { enabled.insert("openai") }
+        if trackAgy && !agy.envDisabled { enabled.insert("agy") }
+        if trackSystem && !system.envDisabled { enabled.insert("system") }
+        var withData = Set<String>()
+        if store.snapshot?.activeAccount != nil { withData.insert("claude") }
+        if openai.activeAccount != nil { withData.insert("openai") }
+        if agy.activeAccount != nil { withData.insert("agy") }
+        return TrackerPreference.resolveMenuBarProvider(
+            selection: menuBarProvider,
+            activeTab: providerTab,
+            lastAITab: lastAIProviderTab,
+            enabled: enabled,
+            withData: withData)
+    }
 
     var body: some Scene {
         MenuBarExtra {
@@ -36,40 +61,80 @@ struct AISmartbarApp: App {
                 .environmentObject(agy)
                 .environmentObject(system)
         } label: {
+            let provider = activeMenuBarProvider
+            let baseSummary: String = {
+                switch provider {
+                case "openai": return openai.accessibilitySummary
+                case "agy": return agy.accessibilitySummary
+                case "system": return "AI smartbar: System monitor"
+                default: return store.accessibilitySummary
+                }
+            }()
+            let baseTooltip: String = {
+                switch provider {
+                case "openai": return openai.tooltipSummary
+                case "agy": return agy.tooltipSummary
+                case "system": return "AI smartbar · System monitor"
+                default: return store.tooltipSummary
+                }
+            }()
             // A waiting release badges the icon itself, so a device announces
             // an update without the user opening anything.
             let summary = updates.pendingVersion.isEmpty
-                ? store.accessibilitySummary
-                : "\(store.accessibilitySummary). Update to "
+                ? baseSummary
+                : "\(baseSummary). Update to "
                   + "\(updates.pendingVersion) available"
             // Sighted-user hover tooltip. `.help()` on a MenuBarExtra label is
             // a no-op — macOS only renders the status item button's native
-            // toolTip — so push it there directly. This closure re-runs on
-            // every published store change (ObservableObject re-renders on any
-            // @Published mutation), so the tooltip stays live in the
-            // background even with the popover closed. Richer than the concise
-            // `summary` VoiceOver label because a tooltip has the room: the
-            // active account plus each window's reset countdown. (Linux's
-            // AppIndicator.set_title and Windows' pystray icon.title already
-            // show a native hover tooltip — see tray_controller.py's set_title
-            // — so macOS was the one platform without one.)
+            // toolTip — so push it there directly.
             let _ = StatusItemLocator.shared.updateTooltip(
                 updates.pendingVersion.isEmpty
-                ? store.tooltipSummary
-                : "\(store.tooltipSummary)\n\nUpdate to "
+                ? baseTooltip
+                : "\(baseTooltip)\n\nUpdate to "
                   + "\(updates.pendingVersion) available")
             // Optional text beside the icon (off by default). The colored
             // pills stay a baked NSImage; the label is live SwiftUI Text so
-            // it inherits the menu bar's own light/dark vibrancy — a color
-            // baked into the bitmap could not adapt to the bar behind it.
-            let labelText = store.menuBarText(mode: menuBarLabel, source: menuBarSource)
-            HStack(spacing: 3) {
-                Image(nsImage: updates.pendingVersion.isEmpty
-                      ? store.icon
-                      : MenuBarIcon.badged(store.icon))
+            // it inherits the menu bar's own light/dark vibrancy.
+            let labelText: String = {
+                switch provider {
+                case "openai":
+                    return openai.menuBarText(mode: menuBarLabel, source: menuBarSource)
+                case "agy":
+                    return agy.menuBarText(mode: menuBarLabel, source: menuBarSource)
+                case "system":
+                    return ""
+                default:
+                    return store.menuBarText(mode: menuBarLabel, source: menuBarSource)
+                }
+            }()
+            let labelStatus: Status? = {
+                switch provider {
+                case "openai": return openai.menuBarStatus(source: menuBarSource)
+                case "agy": return agy.menuBarStatus(source: menuBarSource)
+                case "system": return nil
+                default: return store.menuBarStatus(source: menuBarSource)
+                }
+            }()
+            let pillIcon: NSImage = {
+                switch provider {
+                case "openai": return openai.icon
+                case "agy": return agy.icon
+                default: return store.icon
+                }
+            }()
+            let markIcon = MenuBarIcon.providerMarkImage(for: provider)
+            HStack(spacing: 2) {
+                Image(nsImage: provider == "system" && !updates.pendingVersion.isEmpty
+                      ? MenuBarIcon.badged(markIcon)
+                      : markIcon)
+                if provider != "system" {
+                    Image(nsImage: updates.pendingVersion.isEmpty
+                          ? pillIcon
+                          : MenuBarIcon.badged(pillIcon))
+                }
                 if !labelText.isEmpty {
-                    MenuBarLabel(text: labelText,
-                                 status: store.menuBarStatus(source: menuBarSource))
+                    MenuBarLabel(text: labelText, status: labelStatus)
+                        .padding(.leading, 1)
                 }
             }
             .accessibilityElement(children: .ignore)

@@ -16,6 +16,10 @@ final class UsageStore: ObservableObject {
     @Published var removeError: String?  // sticky until the next attempt or popover close
     /// A `cswap switch` is running: a second one would race it.
     @Published private(set) var switchInFlight = false
+    /// User toggle ("Trackers → Claude"): when false, stops cswap polling
+    /// and presence beats completely so zero subprocesses spawn.
+    @Published private(set) var trackingEnabled: Bool =
+        TrackerPreference.isEnabled(TrackerPreference.trackClaudeKey)
 
     /// Per-account device counts. Owned here rather than beside the store
     /// because it needs every snapshot, including the ones taken while the
@@ -102,11 +106,10 @@ final class UsageStore: ObservableObject {
     }
 
     init() {
-        rescheduleTimer(interval: baseInterval)
         // The menu-bar label's reset countdown and the tooltip read the
         // clock, but the label re-renders only when this store publishes —
         // and an idle poll is three minutes apart. A minute tick keeps them
-        // current.
+        // current even when another provider drives the menu bar.
         let clock = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.objectWillChange.send() }
         }
@@ -117,14 +120,45 @@ final class UsageStore: ObservableObject {
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
+            Task { @MainActor in
+                guard let self, self.trackingEnabled else { return }
+                self.refresh()
+            }
         }
         activationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
+            Task { @MainActor in
+                guard let self, self.trackingEnabled else { return }
+                self.refresh()
+            }
         }
-        refresh()
+        if trackingEnabled {
+            rescheduleTimer(interval: baseInterval)
+            refresh()
+        }
+    }
+
+    /// Turn Claude tracking on or off live without restarting the app.
+    func setEnabled(_ enabled: Bool) {
+        guard enabled != trackingEnabled else { return }
+        trackingEnabled = enabled
+        presence.setEnabled(enabled)
+        if enabled {
+            rescheduleTimer(interval: baseInterval)
+            refresh(force: true)
+        } else {
+            timer?.invalidate()
+            timer = nil
+            timerInterval = 0
+            fetchGeneration += 1
+            isRefreshing = false
+            snapshot = nil
+            lastError = nil
+            consecutiveFailures = 0
+            clearActionErrors()
+            icon = MenuBarIcon.image(for: [])
+        }
     }
 
     deinit {
@@ -159,7 +193,7 @@ final class UsageStore: ObservableObject {
     /// Triggers stack (timer, wake, activation, popover open): a short
     /// throttle dedupes them; `force` (manual button, post-switch) bypasses.
     func refresh(force: Bool = false) {
-        guard !isRefreshing else { return }
+        guard trackingEnabled, !isRefreshing else { return }
         if !force, let last = lastAttempt, Date().timeIntervalSince(last) < 3 {
             return
         }

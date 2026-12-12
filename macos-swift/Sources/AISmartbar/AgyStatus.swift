@@ -4,12 +4,18 @@
 // wording — and Swift only decodes it. Every mapping and CLI invocation lives
 // in core/agy.py (a disabled or absent helper prints an empty list, which
 // hides the tab here too).
+import AppKit
 import Foundation
 
 @MainActor
 final class AgyStatus: ObservableObject {
     @Published private(set) var accounts: [Account] = []
+    @Published private(set) var icon: NSImage = MenuBarIcon.image(for: [])
     @Published private(set) var isRefreshing = false
+    @Published private(set) var hasFetched = false
+    @Published private(set) var envDisabled = false
+    @Published private(set) var trackingEnabled: Bool =
+        TrackerPreference.isEnabled(TrackerPreference.trackAgyKey)
     @Published private(set) var switchInFlight = false
     @Published private(set) var isStale = false
     @Published private(set) var lastError: String?
@@ -21,11 +27,36 @@ final class AgyStatus: ObservableObject {
     /// refreshes on open (throttled by ifOlderThan). Pinned by tests/test_agy.py.
     static let refreshInterval: TimeInterval = 180
 
+    var activeAccount: Account? { accounts.first(where: { $0.active }) }
+
     /// When agy last measured usage — active account first, else first dated
     /// account (mirror of Snapshot.dataDate).
     var dataDate: Date? {
-        accounts.first(where: { $0.active })?.fetchedAt
-            ?? accounts.compactMap(\.fetchedAt).first
+        activeAccount?.fetchedAt ?? accounts.compactMap(\.fetchedAt).first
+    }
+
+    var accessibilitySummary: String {
+        guard let account = activeAccount else {
+            return hasFetched ? "AI smartbar (Gemini): no data"
+                              : "AI smartbar (Gemini): loading"
+        }
+        return "AI smartbar (Gemini): \(account.summary)"
+    }
+
+    var tooltipSummary: String {
+        guard let account = activeAccount else {
+            return hasFetched ? "AI smartbar (Gemini): no data"
+                              : "AI smartbar (Gemini): loading"
+        }
+        return account.tooltip()
+    }
+
+    func menuBarText(mode: String, source: String) -> String {
+        activeAccount?.menuBarLabel(mode: mode, source: source) ?? ""
+    }
+
+    func menuBarStatus(source: String) -> Status? {
+        activeAccount?.menuBarLabelStatus(source: source)
     }
 
     private var timer: Timer?
@@ -37,10 +68,18 @@ final class AgyStatus: ObservableObject {
         let accounts: [Account]
         let stale: Bool
         let error: String
+        let disabled: Bool
     }
 
     init() {
-        refresh()
+        if trackingEnabled {
+            refresh()
+            startTimer()
+        }
+    }
+
+    private func startTimer() {
+        timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: Self.refreshInterval,
                                      repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
@@ -48,7 +87,30 @@ final class AgyStatus: ObservableObject {
         timer?.tolerance = Self.refreshInterval / 10
     }
 
+    func setEnabled(_ enabled: Bool) {
+        guard enabled != trackingEnabled else { return }
+        trackingEnabled = enabled
+        if enabled {
+            if !envDisabled {
+                startTimer()
+                refresh()
+            }
+        } else {
+            timer?.invalidate()
+            timer = nil
+            generation += 1
+            isRefreshing = false
+            isStale = false
+            lastError = nil
+            switchError = nil
+            removeError = nil
+            accounts = []
+            icon = MenuBarIcon.image(for: [])
+        }
+    }
+
     func refresh(ifOlderThan maxAge: TimeInterval = 0) {
+        guard trackingEnabled, !envDisabled else { return }
         if maxAge > 0, let last = lastStarted,
            Date().timeIntervalSince(last) < maxAge { return }
         lastStarted = Date()
@@ -60,14 +122,29 @@ final class AgyStatus: ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self, current == self.generation else { return }
                 self.isRefreshing = false
+                self.hasFetched = true
                 self.lastRefresh = Date()
                 guard let fetched else {
                     self.isStale = !self.accounts.isEmpty
                     self.lastError = "last refresh failed; showing old data"
                     return
                 }
+                if fetched.disabled {
+                    self.envDisabled = true
+                    self.timer?.invalidate()
+                    self.timer = nil
+                    self.isStale = false
+                    self.lastError = nil
+                    if !self.accounts.isEmpty {
+                        self.accounts = []
+                        self.icon = MenuBarIcon.image(for: [])
+                    }
+                    return
+                }
                 if fetched.accounts != self.accounts {
                     self.accounts = fetched.accounts
+                    self.icon = MenuBarIcon.image(
+                        for: self.activeAccount?.pillStates ?? [])
                 }
                 self.isStale = fetched.stale
                 self.lastError = fetched.error.isEmpty ? nil : fetched.error
@@ -91,6 +168,7 @@ final class AgyStatus: ObservableObject {
             copy.active = (copy.email == email)
             return copy
         }
+        icon = MenuBarIcon.image(for: activeAccount?.pillStates ?? [])
         generation += 1
         isRefreshing = false
         Task.detached(priority: .userInitiated) {
@@ -126,9 +204,12 @@ final class AgyStatus: ObservableObject {
     /// nil = helper unavailable (missing checkout, bad JSON); keep the
     /// last-good list rather than blanking the tab on a hiccup.
     nonisolated private static func fetchResult() -> FetchResult? {
-        guard let raw = Launcher.json(["--agy", "--json"]),
-              let rows = raw["accounts"] as? [[String: Any]]
-        else { return nil }
+        guard let raw = Launcher.json(["--agy", "--json"]) else { return nil }
+        if raw["disabled"] as? Bool == true {
+            return FetchResult(accounts: [], stale: false, error: "",
+                               disabled: true)
+        }
+        guard let rows = raw["accounts"] as? [[String: Any]] else { return nil }
         let accounts = rows.enumerated().map { index, row in
             let metrics = (row["metrics"] as? [[String: Any]] ?? []).map {
                 metric in
@@ -156,7 +237,8 @@ final class AgyStatus: ObservableObject {
         }
         let stale = raw["stale"] as? Bool ?? false
         let error = raw["error"] as? String ?? ""
-        return FetchResult(accounts: accounts, stale: stale, error: error)
+        return FetchResult(accounts: accounts, stale: stale, error: error,
+                           disabled: false)
     }
 
     nonisolated private static func runSwitch(_ email: String) -> String? {

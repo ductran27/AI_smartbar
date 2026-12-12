@@ -84,4 +84,145 @@ enum MenuBarIcon {
     /// System red — brighter than either usage red (#E4604B / #CC2F2F) so an
     /// update never reads as a usage alarm.
     static let badgeColor = NSColor(red: 1.0, green: 0.23, blue: 0.19, alpha: 1)
+
+    // MARK: - Provider mark for the macOS status bar
+
+    /// Cached template NSImages (one per provider kind) so the menu-bar label
+    /// never redraws vector paths on minute ticks. `isTemplate = true` lets
+    /// macOS tint the mark automatically for light/dark menu bar vibrancy.
+    private static var markCache: [String: NSImage] = [:]
+    private static let markLock = NSLock()
+
+    static func providerMarkImage(for kind: String,
+                                  glyphSize: CGFloat = 13) -> NSImage {
+        let key = "\(kind)-\(Int(glyphSize))"
+        markLock.lock()
+        if let cached = markCache[key] {
+            markLock.unlock()
+            return cached
+        }
+        markLock.unlock()
+
+        let canvas = NSSize(width: glyphSize + 1, height: pillHeight)
+        let ox = (canvas.width - glyphSize) / 2
+        let oy = (canvas.height - glyphSize) / 2
+        let image = NSImage(size: canvas, flipped: true) { _ in
+            NSColor.black.setStroke()
+            NSColor.black.setFill()
+            switch kind {
+            case "claude":
+                drawClaudeMark(origin: NSPoint(x: ox, y: oy), size: glyphSize)
+            case "openai":
+                drawOpenAIMark(origin: NSPoint(x: ox, y: oy), size: glyphSize)
+            case "agy":
+                drawAgyMark(origin: NSPoint(x: ox, y: oy), size: glyphSize)
+            case "system":
+                drawSystemMark(origin: NSPoint(x: ox, y: oy), size: glyphSize)
+            default:
+                drawClaudeMark(origin: NSPoint(x: ox, y: oy), size: glyphSize)
+            }
+            return true
+        }
+        image.isTemplate = true
+        markLock.lock()
+        markCache[key] = image
+        markLock.unlock()
+        return image
+    }
+
+    private static let claudeReach: [CGFloat] =
+        [1.00, 0.86, 0.94, 0.82, 0.90, 1.00, 0.84, 0.92, 0.88, 0.97, 0.83]
+    private static let claudeSkew: [CGFloat] =
+        [0.00, 0.04, -0.03, 0.02, -0.05, 0.01, 0.03, -0.02, 0.05, -0.01, 0.02]
+
+    private static func drawClaudeMark(origin: NSPoint, size: CGFloat) {
+        let cx = origin.x + size / 2
+        let cy = origin.y + size / 2
+        let tau = CGFloat.pi * 2
+        let base = size * 0.075
+        let path = NSBezierPath()
+        for (i, reach) in claudeReach.enumerated() {
+            let angle = tau * CGFloat(i) / CGFloat(claudeReach.count)
+                + tau * claudeSkew[i] - tau / 4
+            let nx = cos(angle + tau / 4), ny = sin(angle + tau / 4)
+            let tip = size * 0.5 * reach
+            path.move(to: NSPoint(x: cx + base * nx, y: cy + base * ny))
+            path.line(to: NSPoint(x: cx + tip * cos(angle),
+                                  y: cy + tip * sin(angle)))
+            path.line(to: NSPoint(x: cx - base * nx, y: cy - base * ny))
+            path.close()
+        }
+        let hub = size * 0.14
+        path.appendOval(in: NSRect(x: cx - hub, y: cy - hub,
+                                   width: hub * 2, height: hub * 2))
+        path.fill()
+    }
+
+    private static func drawOpenAIMark(origin: NSPoint, size: CGFloat) {
+        let cx = origin.x + size / 2
+        let cy = origin.y + size / 2
+        let tau = CGFloat.pi * 2
+        let peak = size * 0.46
+        let valley = peak * 0.78
+        let core = size * 0.23
+        func polar(_ r: CGFloat, _ angle: CGFloat) -> NSPoint {
+            NSPoint(x: cx + r * cos(angle), y: cy + r * sin(angle))
+        }
+        let path = NSBezierPath()
+        path.move(to: polar(valley, 0))
+        for k in 0..<6 {
+            let here = tau * CGFloat(k) / 6
+            let next = tau * CGFloat(k + 1) / 6
+            path.curve(to: polar(valley, next),
+                       controlPoint1: polar(peak, here + tau / 24),
+                       controlPoint2: polar(peak, next - tau / 24))
+        }
+        path.close()
+        for k in 0..<6 {
+            let pt = polar(core, tau * CGFloat(k) / 6 + tau / 12)
+            if k == 0 { path.move(to: pt) } else { path.line(to: pt) }
+        }
+        path.close()
+        path.lineWidth = max(1, size * 0.13)
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+        path.stroke()
+    }
+
+    private static func drawAgyMark(origin: NSPoint, size: CGFloat) {
+        let cx = origin.x + size / 2
+        let cy = origin.y + size / 2
+        let arch = NSBezierPath()
+        arch.move(to: NSPoint(x: cx - size * 0.36, y: cy + size * 0.38))
+        arch.curve(to: NSPoint(x: cx, y: cy - size * 0.40),
+                   controlPoint1: NSPoint(x: cx - size * 0.18, y: cy - size * 0.02),
+                   controlPoint2: NSPoint(x: cx - size * 0.07, y: cy - size * 0.40))
+        arch.curve(to: NSPoint(x: cx + size * 0.36, y: cy + size * 0.38),
+                   controlPoint1: NSPoint(x: cx + size * 0.07, y: cy - size * 0.40),
+                   controlPoint2: NSPoint(x: cx + size * 0.18, y: cy - size * 0.02))
+        arch.lineWidth = max(1.1, size * 0.14)
+        arch.lineCapStyle = .round
+        arch.lineJoinStyle = .round
+        arch.stroke()
+
+        let r = size * 0.12
+        NSBezierPath(ovalIn: NSRect(x: cx - r, y: cy + size * 0.18 - r,
+                                    width: r * 2, height: r * 2)).fill()
+    }
+
+    private static func drawSystemMark(origin: NSPoint, size: CGFloat) {
+        let cx = origin.x + size / 2
+        let cy = origin.y + size / 2
+        let path = NSBezierPath()
+        path.move(to: NSPoint(x: cx - size * 0.46, y: cy))
+        path.line(to: NSPoint(x: cx - size * 0.20, y: cy))
+        path.line(to: NSPoint(x: cx - size * 0.06, y: cy - size * 0.34))
+        path.line(to: NSPoint(x: cx + size * 0.10, y: cy + size * 0.30))
+        path.line(to: NSPoint(x: cx + size * 0.22, y: cy))
+        path.line(to: NSPoint(x: cx + size * 0.46, y: cy))
+        path.lineWidth = max(1.1, size * 0.14)
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+        path.stroke()
+    }
 }

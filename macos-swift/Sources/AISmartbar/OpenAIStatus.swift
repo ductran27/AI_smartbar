@@ -4,11 +4,18 @@
 // wording — and Swift only decodes it. Every mapping and every local data
 // source lives in core/codex.py (a disabled helper prints an empty list,
 // which hides the tab here too).
+import AppKit
 import Foundation
 
 @MainActor
 final class OpenAIStatus: ObservableObject {
     @Published private(set) var accounts: [Account] = []
+    @Published private(set) var icon: NSImage = MenuBarIcon.image(for: [])
+    @Published private(set) var isRefreshing = false
+    @Published private(set) var hasFetched = false
+    @Published private(set) var envDisabled = false
+    @Published private(set) var trackingEnabled: Bool =
+        TrackerPreference.isEnabled(TrackerPreference.trackOpenAIKey)
     @Published var removeError: String?  // sticky until the next attempt
 
     /// These numbers move only while Codex is actually being used, so a
@@ -16,12 +23,50 @@ final class OpenAIStatus: ObservableObject {
     /// on open. Pinned by tests/test_codex.py.
     static let refreshInterval: TimeInterval = 120
 
+    var activeAccount: Account? { accounts.first(where: { $0.active }) }
+
+    var accessibilitySummary: String {
+        guard let account = activeAccount else {
+            return hasFetched ? "AI smartbar (OpenAI): no data"
+                              : "AI smartbar (OpenAI): loading"
+        }
+        return "AI smartbar (OpenAI): \(account.summary)"
+    }
+
+    var tooltipSummary: String {
+        guard let account = activeAccount else {
+            return hasFetched ? "AI smartbar (OpenAI): no data"
+                              : "AI smartbar (OpenAI): loading"
+        }
+        return account.tooltip()
+    }
+
+    func menuBarText(mode: String, source: String) -> String {
+        activeAccount?.menuBarLabel(mode: mode, source: source) ?? ""
+    }
+
+    func menuBarStatus(source: String) -> Status? {
+        activeAccount?.menuBarLabelStatus(source: source)
+    }
+
     private var timer: Timer?
     private var generation = 0  // stamps fetches; a removal supersedes them
     private var lastStarted: Date?
 
+    private struct FetchResult {
+        let accounts: [Account]
+        let disabled: Bool
+    }
+
     init() {
-        refresh()
+        if trackingEnabled {
+            refresh()
+            startTimer()
+        }
+    }
+
+    private func startTimer() {
+        timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: Self.refreshInterval,
                                      repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
@@ -29,20 +74,57 @@ final class OpenAIStatus: ObservableObject {
         timer?.tolerance = Self.refreshInterval / 10   // lets macOS coalesce wakeups
     }
 
+    func setEnabled(_ enabled: Bool) {
+        guard enabled != trackingEnabled else { return }
+        trackingEnabled = enabled
+        if enabled {
+            if !envDisabled {
+                startTimer()
+                refresh()
+            }
+        } else {
+            timer?.invalidate()
+            timer = nil
+            generation += 1
+            isRefreshing = false
+            removeError = nil
+            accounts = []
+            icon = MenuBarIcon.image(for: [])
+        }
+    }
+
     /// `ifOlderThan` lets the popover-open path skip a spawn when a fetch
     /// just ran; timers, the Refresh button and removals pass nothing.
     func refresh(ifOlderThan maxAge: TimeInterval = 0) {
+        guard trackingEnabled, !envDisabled else { return }
         if maxAge > 0, let last = lastStarted,
            Date().timeIntervalSince(last) < maxAge { return }
         lastStarted = Date()
+        isRefreshing = true
         generation += 1
         let current = generation
         Task.detached(priority: .utility) {
-            let fetched = Self.fetchAccounts()
+            let fetched = Self.fetchResult()
             await MainActor.run { [weak self] in
-                guard let self, let fetched,
-                      current == self.generation else { return }
-                if fetched != self.accounts { self.accounts = fetched }
+                guard let self, current == self.generation else { return }
+                self.isRefreshing = false
+                self.hasFetched = true
+                guard let fetched else { return }
+                if fetched.disabled {
+                    self.envDisabled = true
+                    self.timer?.invalidate()
+                    self.timer = nil
+                    if !self.accounts.isEmpty {
+                        self.accounts = []
+                        self.icon = MenuBarIcon.image(for: [])
+                    }
+                    return
+                }
+                if fetched.accounts != self.accounts {
+                    self.accounts = fetched.accounts
+                    self.icon = MenuBarIcon.image(
+                        for: self.activeAccount?.pillStates ?? [])
+                }
             }
         }
     }
@@ -69,13 +151,15 @@ final class OpenAIStatus: ObservableObject {
 
     /// nil = helper unavailable (missing checkout, bad JSON); keep the
     /// last-good list rather than blanking the tab on a hiccup.
-    nonisolated private static func fetchAccounts() -> [Account]? {
+    nonisolated private static func fetchResult() -> FetchResult? {
         // One shared answer via the shared Launcher (was ~25 lines of
         // inlined Process setup — see Launcher.swift).
-        guard let raw = Launcher.json(["--openai", "--json"]),
-              let rows = raw["accounts"] as? [[String: Any]]
-        else { return nil }
-        return rows.enumerated().map { index, row in
+        guard let raw = Launcher.json(["--openai", "--json"]) else { return nil }
+        if raw["disabled"] as? Bool == true {
+            return FetchResult(accounts: [], disabled: true)
+        }
+        guard let rows = raw["accounts"] as? [[String: Any]] else { return nil }
+        let accounts = rows.enumerated().map { index, row in
             let metrics = (row["metrics"] as? [[String: Any]] ?? []).map {
                 metric in
                 Metric(key: metric["key"] as? String ?? "?",
@@ -98,5 +182,6 @@ final class OpenAIStatus: ObservableObject {
             account.stateTextOverride = row["stateText"] as? String ?? ""
             return account
         }
+        return FetchResult(accounts: accounts, disabled: false)
     }
 }

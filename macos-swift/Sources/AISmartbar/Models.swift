@@ -227,16 +227,40 @@ struct Account: Identifiable, Equatable {
     /// Hollow means there is NO measurement behind the dot.
     var dotHollow: Bool { metrics.isEmpty }
 
-    /// States for the twin-pill icon: general all-models pill first, then
-    /// one pill per scoped (per-model) metric. Pills FILL as tokens are
-    /// spent. Empty when there is no data (the renderer draws the hollow
-    /// "?" state).
+    /// States for the twin-pill icon: general all-models pill first (or one
+    /// pill per non-scoped prefix group for providers like Gemini/AGY that
+    /// report `gemini:*` and `3p:*` buckets), then one pill per scoped
+    /// (per-model) metric. Pills FILL as tokens are spent. Empty when there is
+    /// no data (the renderer draws the hollow "?" state).
     var pillStates: [(fraction: Double, status: Status)] {
         var states: [(fraction: Double, status: Status)] = []
-        if let general = generalWorst {
+        var unprefixed: [Metric] = []
+        var groupOrder: [String] = []
+        var grouped: [String: [Metric]] = [:]
+        var scoped: [Metric] = []
+        for metric in metrics {
+            if metric.isScoped {
+                scoped.append(metric)
+            } else if let colon = metric.key.firstIndex(of: ":") {
+                let prefix = String(metric.key[..<colon])
+                if grouped[prefix] == nil {
+                    groupOrder.append(prefix)
+                    grouped[prefix] = []
+                }
+                grouped[prefix]?.append(metric)
+            } else {
+                unprefixed.append(metric)
+            }
+        }
+        if let general = unprefixed.max(by: { $0.pct < $1.pct }) {
             states.append((min(general.pct, 100) / 100, general.status))
         }
-        for metric in metrics where metric.isScoped {
+        for prefix in groupOrder {
+            if let worst = grouped[prefix]?.max(by: { $0.pct < $1.pct }) {
+                states.append((min(worst.pct, 100) / 100, worst.status))
+            }
+        }
+        for metric in scoped {
             states.append((min(metric.pct, 100) / 100, metric.status))
         }
         return states
@@ -267,6 +291,17 @@ struct Account: Identifiable, Equatable {
         return ([email] + lines).joined(separator: "\n")
     }
 
+    /// Resolves the metric a menu-bar readout (`5h` / `7d`) reads: exact key
+    /// match first (Claude, OpenAI), else the first non-scoped grouped key
+    /// ending in `:<source>` (e.g. `gemini:5h`, `gemini:7d`).
+    private func menuBarMetric(for source: String) -> Metric? {
+        if let exact = metrics.first(where: { $0.key == source }) {
+            return exact
+        }
+        let suffix = ":\(source)"
+        return metrics.first(where: { !$0.isScoped && $0.key.hasSuffix(suffix) })
+    }
+
     /// The optional text beside the menu-bar icon — mirror of
     /// model.menu_bar_label (pinned by tests/test_menubar_label_parity.py).
     /// `mode` is what to show ("percentLeft" / "reset"; "off" or an absent
@@ -276,7 +311,7 @@ struct Account: Identifiable, Equatable {
     /// icon alone.
     func menuBarLabel(mode: String, source: String, now: Date = Date()) -> String {
         if mode == "off" { return "" }
-        guard let metric = metrics.first(where: { $0.key == source }) else { return "" }
+        guard let metric = menuBarMetric(for: source) else { return "" }
         switch mode {
         case "percentLeft": return "\(max(0, 100 - metric.usedPct))%"
         case "reset": return metric.liveCountdown(now: now)
@@ -287,7 +322,7 @@ struct Account: Identifiable, Equatable {
     /// The status of the window a menu-bar label reads, so the text can be
     /// tinted the same green→red the pill is — nil when that window is absent.
     func menuBarLabelStatus(source: String) -> Status? {
-        metrics.first(where: { $0.key == source })?.status
+        menuBarMetric(for: source)?.status
     }
 }
 

@@ -289,19 +289,35 @@ def icon_rows(account):
 def pill_states(account):
     """States for the twin-pill icon: [(fraction_used, color)].
 
-    General all-models pill first, then one pill per scoped (per-model)
-    metric in cswap order. Pills FILL as tokens are spent (nearly full =
-    nearly at the limit). Empty list when there is no data — renderers
-    draw the hollow "?" state.
+    General all-models pill first (or one pill per non-scoped prefix group
+    when a provider exposes grouped buckets like `gemini:*` and `3p:*`),
+    then one pill per scoped (per-model) metric in order. Pills FILL as
+    tokens are spent (nearly full = nearly at the limit). Empty list when
+    there is no data — renderers draw the hollow "?" state.
     """
     states = []
-    general = general_worst(account)
-    if general is not None:
+    if account is None:
+        return states
+    unprefixed = []
+    grouped: dict[str, list] = {}
+    scoped = []
+    for m in account.metrics:
+        if m.key.startswith("scoped:"):
+            scoped.append(m)
+        elif ":" in m.key:
+            prefix = m.key.split(":", 1)[0]
+            grouped.setdefault(prefix, []).append(m)
+        else:
+            unprefixed.append(m)
+    if unprefixed:
+        general = max(unprefixed, key=lambda m: m.pct)
         states.append((min(general.pct, 100.0) / 100.0, color(general.pct)))
-    if account is not None:
-        for m in account.metrics:
-            if m.key.startswith("scoped:"):
-                states.append((min(m.pct, 100.0) / 100.0, color(m.pct)))
+    for group_metrics in grouped.values():
+        worst_group = max(group_metrics, key=lambda m: m.pct)
+        states.append((min(worst_group.pct, 100.0) / 100.0,
+                       color(worst_group.pct)))
+    for m in scoped:
+        states.append((min(m.pct, 100.0) / 100.0, color(m.pct)))
     return states
 
 
@@ -514,6 +530,24 @@ MENU_LABEL_PERCENT_LEFT = "percentLeft"
 MENU_LABEL_RESET = "reset"
 
 
+def _menu_bar_metric(account, source: str):
+    """Resolve the metric a menu-bar readout (`5h` / `7d`) reads.
+
+    Prefers an exact key match (`5h`, `7d` — Claude and OpenAI), and falls
+    back to the first non-scoped grouped key ending in `:<source>` (e.g.
+    `gemini:5h`, `gemini:7d` for Gemini/AGY).
+    """
+    exact = next((m for m in account.metrics if m.key == source), None)
+    if exact is not None:
+        return exact
+    suffix = f":{source}"
+    return next(
+        (m for m in account.metrics
+         if not m.key.startswith("scoped:") and m.key.endswith(suffix)),
+        None,
+    )
+
+
 def menu_bar_label(account, mode: str, source: str, now=None) -> str:
     """The optional text beside the twin-pill menu-bar icon, or "".
 
@@ -531,7 +565,7 @@ def menu_bar_label(account, mode: str, source: str, now=None) -> str:
     """
     if account is None or mode == MENU_LABEL_OFF:
         return ""
-    metric = next((m for m in account.metrics if m.key == source), None)
+    metric = _menu_bar_metric(account, source)
     if metric is None:
         return ""
     if mode == MENU_LABEL_PERCENT_LEFT:

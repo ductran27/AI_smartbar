@@ -210,6 +210,30 @@ class TestPillStates(Env):
         self.assertEqual(model.pill_states(account(metrics=[])), [])
         self.assertEqual(model.pill_states(None), [])
 
+    def test_grouped_provider_metrics_emit_one_pill_per_group(self):
+        # Gemini/AGY reports gemini:* and 3p:* buckets; each group gets one
+        # pill using its worst window, matching the twin-pill design.
+        a = account(metrics=[
+            metric("gemini:5h", 12.0, label="Gemini 5h", short="G 5h"),
+            metric("gemini:7d", 65.0, label="Gemini 7d", short="G 7d"),
+            metric("3p:5h", 0.0, label="Claude 5h", short="C 5h"),
+            metric("3p:7d", 30.0, label="Claude 7d", short="C 7d"),
+        ])
+        self.assertEqual(model.pill_states(a),
+                         [(0.65, "yellow"), (0.30, "green")])
+
+    def test_menu_bar_label_matches_grouped_provider_window(self):
+        now = datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc)
+        a = account(metrics=[
+            metric("gemini:5h", 12.0, label="Gemini 5h", short="G 5h",
+                   resets_at="2026-12-12T14:20:00Z"),
+            metric("gemini:7d", 65.0, label="Gemini 7d", short="G 7d",
+                   resets_at="2026-12-13T01:30:00Z"),
+        ])
+        self.assertEqual(model.menu_bar_label(a, "percentLeft", "5h", now=now), "88%")
+        self.assertEqual(model.menu_bar_label(a, "percentLeft", "7d", now=now), "35%")
+        self.assertEqual(model.menu_bar_label(a, "reset", "5h", now=now), "4h 20m")
+
 
 class TestFormatting(Env):
     def setUp(self):

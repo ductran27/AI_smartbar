@@ -13,6 +13,7 @@ between polls; `--agy --json` (macOS Swift) and manual refreshes fetch fresh.
 """
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import re
@@ -415,11 +416,34 @@ def _sync_with_status(now, *, fresh: bool = False) -> tuple[dict, str]:
     now_iso = _iso(now.timestamp())
     probe_error = ""
 
-    try:
-        email = login(exe)
-    except _ProbeError as exc:
-        _last_error = str(exc)
-        return reg, _last_error
+    # When an account is already known to be active, probe login status and
+    # usage concurrently to save ~1s of wall time per poll. When signed out,
+    # check login first so we don't spawn `agy usage` unnecessarily.
+    usage_result = None
+    usage_error = None
+    if reg.get("active"):
+        def _probe_usage():
+            try:
+                return fetch_usage(exe, now=now), None
+            except _ProbeError as exc:
+                return None, exc
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            login_fut = pool.submit(login, exe)
+            usage_fut = pool.submit(_probe_usage)
+            try:
+                email = login_fut.result()
+            except _ProbeError as exc:
+                usage_fut.result()  # drain before returning
+                _last_error = str(exc)
+                return reg, _last_error
+            usage_result, usage_error = usage_fut.result()
+    else:
+        try:
+            email = login(exe)
+        except _ProbeError as exc:
+            _last_error = str(exc)
+            return reg, _last_error
 
     if email:
         if reg.get("active") != email:
@@ -429,15 +453,18 @@ def _sync_with_status(now, *, fresh: bool = False) -> tuple[dict, str]:
             reg["active"] = email
         entry = reg.setdefault("accounts", {}).setdefault(
             email, {"lastSeen": now_iso})
-        try:
-            metrics = fetch_usage(exe, now=now)
-        except _ProbeError as exc:
+        if usage_result is None and usage_error is None:
+            try:
+                usage_result = fetch_usage(exe, now=now)
+            except _ProbeError as exc:
+                usage_error = exc
+        if usage_error is not None:
             # Login succeeded even if usage failed — keep existing metrics
             # if any, and don't stamp lastPolledAt so the next poll retries.
-            probe_error = str(exc)
+            probe_error = str(usage_error)
         else:
-            if metrics:
-                entry["metrics"] = metrics
+            if usage_result:
+                entry["metrics"] = usage_result
                 entry["measuredAt"] = now_iso
             reg["lastPolledAt"] = now_iso
     else:
@@ -592,6 +619,14 @@ def accounts(now=None, *, fresh: bool = False) -> list:
 
 def payload(now=None, *, fresh: bool = True) -> dict:
     """The `--agy --json` body: FINAL display data, Swift maps nothing."""
+    if not enabled():
+        return {
+            "accounts": [],
+            "updatedAt": "",
+            "stale": False,
+            "error": "",
+            "disabled": True,
+        }
     accts = accounts(now, fresh=fresh)
     err = last_error()
     active = next((a for a in accts if a.active and a.fetched_at), None)

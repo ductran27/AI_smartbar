@@ -28,6 +28,11 @@ struct PopoverView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("providerTab") private var providerTab = "claude"
+    @AppStorage(TrackerPreference.lastAIProviderKey) private var lastAIProviderTab = "claude"
+    @AppStorage(TrackerPreference.trackClaudeKey) private var trackClaude = true
+    @AppStorage(TrackerPreference.trackOpenAIKey) private var trackOpenAI = true
+    @AppStorage(TrackerPreference.trackAgyKey) private var trackAgy = true
+    @AppStorage(TrackerPreference.trackSystemKey) private var trackSystem = true
     /// Where the header's scroll buttons go next, reported by the card list
     /// on screen. Empty when that list does not scroll.
     @State private var listStep = CardListStep()
@@ -63,24 +68,47 @@ struct PopoverView: View {
                 if selectedProvider == "system" {
                     // The System tab must not hide what a first run or a broken
                     // cswap needs the user to SEE (mirror of popover_layout):
-                    // the loading/error/onboarding lines render above the vitals.
-                    if store.snapshot == nil {
-                        loadingOrError
-                    } else if !hasClaudeAccounts && openai.accounts.isEmpty
-                                && agy.accounts.isEmpty {
-                        Label("No accounts yet — sign in to Claude Code and it will be registered automatically",
-                              systemImage: "person.crop.circle.badge.plus")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(palette.textSecondary)
-                            .lineLimit(2)
+                    // the loading/error/onboarding lines render above the vitals
+                    // (only when Claude tracking is enabled).
+                    if trackClaude {
+                        if store.snapshot == nil {
+                            loadingOrError
+                        } else if !hasClaudeAccounts && openai.accounts.isEmpty
+                                    && agy.accounts.isEmpty {
+                            Label("No accounts yet — sign in to Claude Code and it will be registered automatically",
+                                  systemImage: "person.crop.circle.badge.plus")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(palette.textSecondary)
+                                .lineLimit(2)
+                        }
                     }
                     if let payload = system.payload {
                         SystemView(payload: payload)
+                    } else if !trackClaude {
+                        HStack(spacing: 9) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Loading system vitals…")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(palette.textSecondary)
+                        }
                     }
                 } else if selectedProvider == "openai" {
-                    openAIList
+                    if openai.accounts.isEmpty {
+                        providerEmptyState(
+                            loading: !openai.hasFetched || openai.isRefreshing,
+                            message: "No OpenAI accounts found — sign in to Codex CLI")
+                    } else {
+                        openAIList
+                    }
                 } else if selectedProvider == "agy" {
-                    agyList
+                    if agy.accounts.isEmpty {
+                        providerEmptyState(
+                            loading: !agy.hasFetched || agy.isRefreshing,
+                            message: "No Gemini accounts found — sign in with agy login")
+                    } else {
+                        agyList
+                    }
                 } else if let snapshot = store.snapshot {
                     if snapshot.activeAccount == nil {
                         Label(snapshot.accounts.isEmpty
@@ -121,17 +149,18 @@ struct PopoverView: View {
                                    tab: selectedProvider)
             }
         )
-        // Opening the popover is the user looking: fetch now so the numbers
-        // match /usage (cswap's store paces the real network traffic), and
-        // re-read the updater's state file (a cheap local read).
+        // Opening the popover is the user looking: refresh ONLY the visible
+        // tab (instead of bursting all 4 subprocesses at once) and re-read
+        // the updater's cheap local state file. Other tabs refresh lazily on
+        // selection.
         .onAppear {
-            store.refresh()
             updates.reload()
-            // A fetch from a moment ago is fresh enough: re-opening the
-            // panel repeatedly spawned a helper process per open.
-            openai.refresh(ifOlderThan: 30)
-            agy.refresh(ifOlderThan: 30)
-            system.refresh(ifOlderThan: 30)
+            rememberAIProvider(selectedProvider)
+            refreshTab(selectedProvider)
+        }
+        .onChange(of: selectedProvider) { next in
+            rememberAIProvider(next)
+            refreshTab(next)
         }
         // Errors are about the last thing the user did; a fresh open
         // starts clean rather than replaying a failure from an hour ago.
@@ -181,7 +210,16 @@ struct PopoverView: View {
     }
 
     private var hasClaudeAccounts: Bool {
-        !(store.snapshot?.accounts.isEmpty ?? true)
+        trackClaude && !(store.snapshot?.accounts.isEmpty ?? true)
+    }
+
+    private var enabledTrackers: [String] {
+        var list: [String] = []
+        if trackClaude { list.append("claude") }
+        if trackOpenAI && !openai.envDisabled { list.append("openai") }
+        if trackAgy && !agy.envDisabled { list.append("agy") }
+        if trackSystem && !system.envDisabled { list.append("system") }
+        return list
     }
 
     /// The tabs that actually have something to show. System rides the same
@@ -192,9 +230,15 @@ struct PopoverView: View {
     private var availableTabs: [String] {
         var tabs: [String] = []
         if hasClaudeAccounts { tabs.append("claude") }
-        if !openai.accounts.isEmpty { tabs.append("openai") }
-        if !agy.accounts.isEmpty { tabs.append("agy") }
-        if system.payload != nil { tabs.append("system") }
+        if trackOpenAI && !openai.envDisabled && !openai.accounts.isEmpty {
+            tabs.append("openai")
+        }
+        if trackAgy && !agy.envDisabled && !agy.accounts.isEmpty {
+            tabs.append("agy")
+        }
+        if trackSystem && !system.envDisabled && system.payload != nil {
+            tabs.append("system")
+        }
         return tabs
     }
 
@@ -211,7 +255,46 @@ struct PopoverView: View {
     }
 
     private var autoSelectedProvider: String {
-        availableTabs.first ?? "claude"
+        availableTabs.first ?? enabledTrackers.first ?? "claude"
+    }
+
+    private func rememberAIProvider(_ id: String) {
+        if TrackerPreference.aiProviders.contains(id), lastAIProviderTab != id {
+            lastAIProviderTab = id
+        }
+    }
+
+    private func refreshTab(_ id: String) {
+        switch id {
+        case "claude":
+            if trackClaude { store.refresh() }
+        case "openai":
+            if trackOpenAI { openai.refresh(ifOlderThan: 30) }
+        case "agy":
+            if trackAgy { agy.refresh(ifOlderThan: 30) }
+        case "system":
+            if trackSystem { system.refresh(ifOlderThan: 30) }
+        default:
+            break
+        }
+    }
+
+    @ViewBuilder
+    private func providerEmptyState(loading: Bool, message: String) -> some View {
+        if loading {
+            HStack(spacing: 9) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Loading usage…")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(palette.textSecondary)
+            }
+        } else {
+            Label(message, systemImage: "person.crop.circle")
+                .font(.system(size: 12.5))
+                .foregroundStyle(palette.textSecondary)
+                .lineLimit(2)
+        }
     }
 
     /// Equal-width tabs across the full row, so the row's edges line up with
@@ -402,7 +485,8 @@ struct PopoverView: View {
     }
 
     private func header(_ proxy: ScrollViewProxy) -> some View {
-        let refreshBusy = store.isRefreshing
+        let refreshBusy = (selectedProvider == "claude" && store.isRefreshing)
+            || (selectedProvider == "openai" && openai.isRefreshing)
             || (selectedProvider == "agy" && agy.isRefreshing)
         return HStack(spacing: 10) {
             Text("AI smartbar")
@@ -436,9 +520,12 @@ struct PopoverView: View {
             }
             HStack(spacing: 0) {
                 Button {
-                    store.refresh(force: true)
-                    openai.refresh()
-                    agy.refresh()
+                    if trackClaude { store.refresh(force: true) }
+                    if trackOpenAI { openai.refresh() }
+                    if trackAgy { agy.refresh() }
+                    if trackSystem && selectedProvider == "system" {
+                        system.refresh()
+                    }
                 } label: {
                     headerIcon("arrow.clockwise.circle", enabled: !refreshBusy)
                 }
