@@ -14,6 +14,7 @@
 // grew, the addresses inside them did not. Sizes come from the table now, so
 // the panel is the same instrument on every platform in type as well as in
 // geometry.
+import AppKit
 import SwiftUI
 
 struct PopoverView: View {
@@ -108,6 +109,18 @@ struct PopoverView: View {
         // panel is meant to read as one instrument on every platform, not as
         // whatever each host's popover material happens to be.
         .background(palette.windowBG)
+        // Keep the MenuBarExtra panel tightly sized to the active tab and
+        // anchored flush beneath the menu bar. Without this, switching from
+        // a tall tab (Claude) to a short one (AGY/OpenAI) leaves the panel
+        // oversized with PopoverView floating vertically centered — creating
+        // a visible gap below the menu bar and sharp unclipped corners.
+        .fixedSize(horizontal: false, vertical: true)
+        .background(
+            GeometryReader { geo in
+                PopoverWindowSizer(contentHeight: geo.size.height,
+                                   tab: selectedProvider)
+            }
+        )
         // Opening the popover is the user looking: fetch now so the numbers
         // match /usage (cswap's store paces the real network traffic), and
         // re-read the updater's state file (a cheap local read).
@@ -657,6 +670,108 @@ private struct ScrollingCardList<Content: View>: View {
             .preference(key: CardListStepKey.self, value: step)
         } else {
             content
+        }
+    }
+}
+
+/// Pure frame computation for pinning the MenuBarExtra panel to its content
+/// height directly beneath the menu bar whenever a tab switch shrinks or
+/// grows the popover.
+enum PopoverWindowLayout {
+    /// Returns the resized window frame keeping the top edge pinned under
+    /// the menu bar, or nil when the window already matches within 0.5pt.
+    static func frame(current: CGRect,
+                      contentHeight: CGFloat,
+                      maxTopY: CGFloat? = nil) -> CGRect? {
+        guard contentHeight > 0 else { return nil }
+        let height = ceil(contentHeight)
+        let topY: CGFloat
+        if let maxTopY, current.maxY < maxTopY - 24 {
+            // AppKit already dropped the window away from the menu bar while
+            // resizing: pull its top edge back up under the bar.
+            topY = maxTopY
+        } else {
+            topY = current.maxY
+        }
+        let target = CGRect(x: current.origin.x,
+                            y: topY - height,
+                            width: current.width,
+                            height: height)
+        if abs(target.origin.y - current.origin.y) < 0.5
+            && abs(target.size.height - current.size.height) < 0.5 {
+            return nil
+        }
+        return target
+    }
+}
+
+/// Resizes the hosting MenuBarExtra NSPanel to match `contentHeight` while
+/// preserving its top edge under the menu bar (on attach, reopen, and every
+/// tab/content height change).
+private struct PopoverWindowSizer: NSViewRepresentable {
+    let contentHeight: CGFloat
+    let tab: String
+
+    func makeNSView(context: Context) -> SizerView {
+        SizerView()
+    }
+
+    func updateNSView(_ view: SizerView, context: Context) {
+        view.desiredHeight = contentHeight
+        view.scheduleResize()
+    }
+
+    final class SizerView: NSView {
+        var desiredHeight: CGFloat = 0
+        private var observer: NSObjectProtocol?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let observer {
+                NotificationCenter.default.removeObserver(observer)
+                self.observer = nil
+            }
+            if let window {
+                observer = NotificationCenter.default.addObserver(
+                    forName: NSWindow.didBecomeKeyNotification,
+                    object: window,
+                    queue: .main
+                ) { [weak self] _ in
+                    self?.scheduleResize()
+                }
+                scheduleResize()
+            }
+        }
+
+        deinit {
+            if let observer {
+                NotificationCenter.default.removeObserver(observer)
+            }
+        }
+
+        func scheduleResize() {
+            DispatchQueue.main.async { [weak self] in
+                self?.applyResize()
+            }
+            // Catch a delayed resize SwiftUI's MenuBarExtra posts on the
+            // next runloop turn after a tab switch; no-op if already right.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                self?.applyResize()
+            }
+        }
+
+        private func applyResize() {
+            guard let window, desiredHeight > 0 else { return }
+            let frameHeight = window.frameRect(
+                forContentRect: NSRect(x: 0, y: 0,
+                                       width: window.frame.width,
+                                       height: desiredHeight)).height
+            let maxTopY = window.screen.map { $0.visibleFrame.maxY - 6 }
+            guard let target = PopoverWindowLayout.frame(
+                current: window.frame,
+                contentHeight: frameHeight,
+                maxTopY: maxTopY) else { return }
+            window.setFrame(target, display: true)
         }
     }
 }
