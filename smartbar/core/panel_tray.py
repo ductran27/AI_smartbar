@@ -71,6 +71,7 @@ class PanelTray:
     def _popover_layout(self, hover=""):
         """Fresh layout for the panel — the builder the macOS popover mirrors."""
         c = self.controller
+        agy_err = getattr(c.snapshot, "agy_error", "") if c.snapshot else ""
         return popover_layout.build(
             c.snapshot, version=__version__,
             pending_version=c.update_pending,
@@ -80,7 +81,10 @@ class PanelTray:
             error=c.last_error if c.snapshot is None else "",
             hover=hover, provider=self.provider, confirm=self.confirm,
             action_error=c.action_error, refreshing=c.refreshing,
-            stale_reason=c.last_error, system=c.system)
+            stale_reason=c.last_error, system=c.system,
+            agy_stale=bool(c.snapshot and getattr(c.snapshot, "agy", None)
+                           and agy_err),
+            agy_stale_reason=agy_err)
 
     def _on_popover_action(self, name):
         """Route a hit-tested click from the panel (always on the UI thread:

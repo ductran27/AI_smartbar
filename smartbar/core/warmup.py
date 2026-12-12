@@ -21,6 +21,14 @@ STATE_KEEP_DAYS = 7
 # day: a broken environment must not eat the daily cap or spam alerts.
 MAX_CONSECUTIVE_FAILURES = 3
 
+# AGY (Antigravity CLI) exposes two independent 5h quota buckets: Gemini
+# ("gemini:5h") and 3P/Claude ("3p:5h"). Before a bucket's window has been
+# started, `agy usage --json` reports pct == 0.0 and a rolling reset_time of
+# `now + 5h` (rather than an empty string), so anything within this slack of
+# a full 5h remaining at 0% used is treated as unstarted/idle.
+AGY_DEFAULT_GROUPS = ("gemini", "3p")
+AGY_WINDOW_SLACK_MINUTES = 2
+
 
 def _env_int(name: str, default: int) -> int:
     try:
@@ -99,6 +107,20 @@ def consecutive_failures(state: dict, ident: str, now) -> int:
         return 0
 
 
+def _rate_gate(state: dict, ident: str, now) -> tuple[bool, str]:
+    streak = consecutive_failures(state, ident, now)
+    if streak >= MAX_CONSECUTIVE_FAILURES:
+        return False, f"{streak} failures in a row — paused until tomorrow"
+    last = state.get("last", {}).get(ident)
+    if last is not None and now - datetime.fromtimestamp(last, tz=timezone.utc) \
+            < timedelta(minutes=COOLDOWN_MINUTES):
+        return False, "cooldown"
+    cap = _env_int("SMARTBAR_WARMUP_DAILY_CAP", DEFAULT_DAILY_CAP)
+    if attempts_today(state, ident, now) >= cap:
+        return False, f"daily cap ({cap}) reached"
+    return True, "idle window, all gates passed"
+
+
 def should_warm(account, now, state, fetched_at):
     """(bool, reason). fetched_at: aware datetime of the snapshot, or None."""
     if in_quiet_hours(os.environ.get("SMARTBAR_WARMUP_QUIET", ""), now):
@@ -125,17 +147,84 @@ def should_warm(account, now, state, fetched_at):
     if not window_idle(account, now):
         return False, "window running"
     ident = account_identity(account.email, account.org_uuid)
-    streak = consecutive_failures(state, ident, now)
-    if streak >= MAX_CONSECUTIVE_FAILURES:
-        return False, f"{streak} failures in a row — paused until tomorrow"
-    last = state.get("last", {}).get(ident)
-    if last is not None and now - datetime.fromtimestamp(last, tz=timezone.utc) \
-            < timedelta(minutes=COOLDOWN_MINUTES):
-        return False, "cooldown"
-    cap = _env_int("SMARTBAR_WARMUP_DAILY_CAP", DEFAULT_DAILY_CAP)
-    if attempts_today(state, ident, now) >= cap:
-        return False, f"daily cap ({cap}) reached"
-    return True, "idle window, all gates passed"
+    return _rate_gate(state, ident, now)
+
+
+def agy_warmup_groups() -> tuple[str, ...]:
+    """AGY 5h quota groups warmup should start, from SMARTBAR_WARMUP_AGY."""
+    raw = os.environ.get("SMARTBAR_WARMUP_AGY", "on").strip().lower()
+    if raw in ("off", "0", "false", "none"):
+        return ()
+    if raw in ("", "on", "all", "true", "1"):
+        return AGY_DEFAULT_GROUPS
+    groups: list[str] = []
+    for token in raw.split(","):
+        name = token.strip()
+        if name == "claude":
+            name = "3p"
+        if name in AGY_DEFAULT_GROUPS and name not in groups:
+            groups.append(name)
+    return tuple(groups)
+
+
+def agy_identity(email: str, group: str) -> str:
+    """State key for one AGY (account, quota-group) pair."""
+    return f"agy:{email}:{group}"
+
+
+def agy_five_hour_metric(account, group: str):
+    """The `{group}:5h` metric for an active, ok AGY account, or None."""
+    if account is None or not account.ok or not account.active:
+        return None
+    target = f"{group}:5h"
+    for metric in account.metrics:
+        if metric.key == target:
+            return metric
+    return None
+
+
+def agy_window_idle(account, group: str, now) -> bool:
+    """True when the AGY account's `{group}:5h` window is not running.
+
+    Unlike Claude, `agy usage --json` reports an unstarted 5h bucket as
+    pct == 0.0 with a floating `reset_time` of `now + 5h`. Once started,
+    pct climbs above 0 or `resets - now` counts down below 5h.
+    """
+    metric = agy_five_hour_metric(account, group)
+    if metric is None:
+        return False
+    if not metric.resets_at:
+        return True
+    resets = parse_iso(metric.resets_at)
+    if resets is None:
+        return False
+    if resets <= now:
+        return True
+    full_window = timedelta(hours=5) - timedelta(minutes=AGY_WINDOW_SLACK_MINUTES)
+    if metric.pct <= 0.0 and (resets - now) >= full_window:
+        return True
+    return False
+
+
+def should_warm_agy(account, group: str, now, state, fetched_at) -> tuple[bool, str]:
+    """(bool, reason) for one AGY quota group on the live account."""
+    if in_quiet_hours(os.environ.get("SMARTBAR_WARMUP_QUIET", ""), now):
+        return False, "quiet hours"
+    if agy_five_hour_metric(account, group) is None:
+        if account is None:
+            return False, f"no {group}:5h usage data"
+        if not account.active or not account.ok:
+            status = getattr(account, "status", "") or ""
+            if status and status != "ok":
+                return False, f"no usage data ({status})"
+            return False, "account not active"
+        return False, f"no {group}:5h usage data"
+    if fetched_at is None or now - fetched_at > timedelta(minutes=MAX_SNAPSHOT_AGE_MINUTES):
+        return False, "snapshot stale or unknown age"
+    if not agy_window_idle(account, group, now):
+        return False, "window running"
+    ident = agy_identity(account.email, group)
+    return _rate_gate(state, ident, now)
 
 
 def record_attempt(state: dict, ident: str, now) -> None:

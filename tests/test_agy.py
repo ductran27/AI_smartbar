@@ -229,6 +229,28 @@ class TestSyncAndRegistry(_AgyEnv):
         self.assertEqual(acct["metrics"][0]["key"], "gemini:5h")
         self.assertAlmostEqual(acct["metrics"][0]["pct"], 10.4, places=1)
         self.assertTrue(acct["metrics"][0]["resetsAt"].endswith("Z"))
+        self.assertEqual(body["updatedAt"], acct["updatedAt"])
+        self.assertTrue(body["updatedAt"].endswith("Z"))
+        self.assertFalse(body["stale"])
+        self.assertEqual(body["error"], "")
+
+    def test_payload_reports_stale_and_error_when_probe_fails_with_cache(self):
+        now = datetime(2026, 12, 12, 5, 0, tzinfo=timezone.utc)
+        with mock.patch.object(agy, "_binary", return_value="/bin/agy"), \
+             mock.patch.object(agy, "login", return_value="a@x.com"), \
+             mock.patch.object(agy, "fetch_usage",
+                               return_value=agy.parse_usage(_sample_usage(now), now=now)):
+            good = agy.payload(now=now)
+        self.assertFalse(good["stale"])
+        self.assertEqual(good["error"], "")
+        with mock.patch.object(agy, "_binary", return_value="/bin/agy"), \
+             mock.patch.object(agy, "login",
+                               side_effect=agy._ProbeError("agy timed out")):
+            stale = agy.payload(now=now + timedelta(minutes=10))
+        self.assertEqual(len(stale["accounts"]), 1)
+        self.assertEqual(stale["updatedAt"], good["updatedAt"])
+        self.assertTrue(stale["stale"])
+        self.assertIn("agy timed out", stale["error"])
 
 
 class TestAgyLayout(unittest.TestCase):
@@ -249,6 +271,41 @@ class TestAgyLayout(unittest.TestCase):
         self.assertIn("tab:agy", hit_names)
         self.assertFalse(any(n.startswith("switch:") for n in hit_names))
         self.assertIn("card:agy:g@x.com", hit_names)
+
+    def test_agy_tab_shows_updated_timestamp_and_stale_tooltip(self):
+        now = datetime(2026, 12, 12, 5, 0, tzinfo=timezone.utc)
+        agy_stamp = "2026-12-12T04:55:00Z"
+        claude_stamp = "2026-12-12T03:00:00Z"
+        snap = model.Snapshot(
+            accounts=[model.Account(number=1, email="c@x.com", active=True)],
+            fetched_at=claude_stamp,
+            agy=[model.Account(
+                number=1, email="g@x.com", active=True, ok=True,
+                status="ok", provider="agy", fetched_at=agy_stamp, metrics=[
+                    model.Metric(key="gemini:5h", label="Gemini 5h",
+                                 short="G 5h", pct=20.0,
+                                 resets_at="2026-12-12T08:00:00Z")])],
+            agy_error="agy timed out",
+        )
+        layout = popover_layout.build(
+            snap, provider="agy", now=now, fetched_at=claude_stamp,
+            stale=False, agy_stale=True, agy_stale_reason="agy timed out")
+        labels = [s.text for s in layout.shapes if hasattr(s, "text")]
+        expected_updated = popover_layout.updated_label(agy_stamp, now)
+        self.assertIn(expected_updated, labels)
+        self.assertIn("stale", labels)
+        stale_hit = next(h for h in layout.hits if h.name == "stale")
+        self.assertEqual(stale_hit.tooltip, "agy timed out")
+
+        # Claude tab keeps its own freshness/stale state, unaffected by AGY.
+        claude_layout = popover_layout.build(
+            snap, provider="claude", now=now, fetched_at=claude_stamp,
+            stale=False, agy_stale=True, agy_stale_reason="agy timed out")
+        claude_labels = [s.text for s in claude_layout.shapes
+                         if hasattr(s, "text")]
+        self.assertIn(popover_layout.updated_label(claude_stamp, now),
+                      claude_labels)
+        self.assertNotIn("stale", claude_labels)
 
 
 @unittest.skipIf(os.name == "nt", "POSIX mock script test")
@@ -290,6 +347,7 @@ class TestAgyParity(unittest.TestCase):
             raise unittest.SkipTest("macos-swift/ is not in this checkout")
         cls.status = (SWIFT_DIR / "AgyStatus.swift").read_text(encoding="utf-8")
         cls.card = (SWIFT_DIR / "AccountCardView.swift").read_text(encoding="utf-8")
+        cls.popover = (SWIFT_DIR / "PopoverView.swift").read_text(encoding="utf-8")
         cls.all_swift = "".join(
             p.read_text(encoding="utf-8") for p in sorted(SWIFT_DIR.glob("*.swift")))
 
@@ -302,6 +360,14 @@ class TestAgyParity(unittest.TestCase):
     def test_swift_refresh_cadence_is_pinned(self):
         self.assertIn("refreshInterval: TimeInterval = 180", self.status)
 
+    def test_swift_agy_status_tracks_freshness_stale_busy_and_alerts(self):
+        for marker in ("isRefreshing", "isStale", "dataDate", "GeminiAlertTracker"):
+            self.assertIn(marker, self.status)
+
+    def test_swift_popover_surfaces_agy_header_state(self):
+        for marker in ("agy.dataDate", "agy.isStale", "agy.isRefreshing"):
+            self.assertIn(marker, self.popover)
+
     def test_swift_card_guards_cross_provider_lookups(self):
         self.assertIn('account.provider == "claude" ? claudeDevices : 0', self.card)
         self.assertIn('account.provider == "claude" ? claudePlan : account.plan', self.card)
@@ -309,6 +375,7 @@ class TestAgyParity(unittest.TestCase):
     def test_every_python_ui_stamps_agy_accounts_through_the_controller(self):
         ctrl = (REPO / "smartbar/core/tray_controller.py").read_text(encoding="utf-8")
         self.assertIn("agy.accounts", ctrl)
+        self.assertIn("agy.last_error", ctrl)
 
 
 if __name__ == "__main__":  # pragma: no cover

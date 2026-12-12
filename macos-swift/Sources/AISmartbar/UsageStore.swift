@@ -324,7 +324,7 @@ final class UsageStore: ObservableObject {
     /// names, as a 5-minute bucket of the parsed timestamp. The API
     /// re-stamps resetsAt with fresh sub-seconds on every real fetch, so
     /// keyed on the raw string a ≥90% account re-notified every 1-3 min.
-    private static func windowIdentity(_ resetsAt: String) -> String {
+    nonisolated static func windowIdentity(_ resetsAt: String) -> String {
         guard let date = TimeRemaining.parseISO(resetsAt) else { return resetsAt }
         return String(Int((date.timeIntervalSince1970 / 300).rounded()))
     }

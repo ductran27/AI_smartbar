@@ -22,7 +22,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-from smartbar.core import branding, cswap, paths, portable, warmup
+from smartbar.core import agy, branding, cswap, paths, portable, warmup
 from smartbar.core.cswap import CswapError
 from smartbar.core.model import account_identity
 
@@ -334,6 +334,128 @@ def ping(account_number: int, claude: str) -> tuple[bool, str]:
     return False, f"claude exited rc={proc.returncode}: {detail}"
 
 
+AGY_GEMINI_MODELS = ("gemini-4-hydrogen-low", "gemini-4-carbon-low", "")
+AGY_3P_MODELS = ("claude-sonnet-5-5-low",)
+
+
+def agy_models_for_group(group: str) -> tuple[str, ...]:
+    """Model fallback list for warming an AGY quota bucket."""
+    if group == "gemini":
+        override = os.environ.get("SMARTBAR_WARMUP_AGY_GEMINI_MODEL", "").strip()
+        return (override,) if override else AGY_GEMINI_MODELS
+    if group == "3p":
+        override = os.environ.get("SMARTBAR_WARMUP_AGY_3P_MODEL", "").strip()
+        return (override,) if override else AGY_3P_MODELS
+    return ("",)
+
+
+def agy_ping_argv(binary: str, model_name: str = "") -> list:
+    """One minimal prompt against `agy` to start a 5h quota bucket."""
+    return [
+        binary,
+        *(["--model", model_name] if model_name else []),
+        "--effort", "low",
+        "--disable-slash-commands",
+        "--print-timeout", f"{PING_TIMEOUT}s",
+        "--output-format", "text",
+        "-p", ".",
+    ]
+
+
+def ping_agy(group: str, binary: str) -> tuple[bool, str]:
+    """One minimal message through `agy` for `group`. (ok, detail)."""
+    models = agy_models_for_group(group)
+    proc = None
+    detail = ""
+    for idx, model_name in enumerate(models):
+        try:
+            proc = subprocess.run(
+                agy_ping_argv(binary, model_name),
+                capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
+                timeout=PING_TIMEOUT,
+                cwd=_ping_cwd(),
+                **portable.no_window(),
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"ping timed out after {PING_TIMEOUT}s"
+        except OSError as exc:
+            return False, f"could not run ping: {exc}"
+        if proc.returncode == 0:
+            return True, f"ok ({model_name})" if model_name else "ok"
+        detail = (proc.stderr or proc.stdout or "").strip()[:160]
+        if idx < len(models) - 1:
+            next_model = models[idx + 1] or "default"
+            log.warning("agy %s ping with %s failed (%s); retrying with %s",
+                        group, model_name or "default", detail, next_model)
+    return False, f"agy exited rc={proc.returncode}: {detail}"
+
+
+def _existing_identities(state: dict) -> set[str]:
+    keys: set[str] = set()
+    for day_map in state.get("days", {}).values():
+        if isinstance(day_map, dict):
+            keys.update(day_map.keys())
+    for section in ("last", "fail"):
+        entries = state.get(section, {})
+        if isinstance(entries, dict):
+            keys.update(entries.keys())
+    return keys
+
+
+def _run_agy_warmup(state: dict, now) -> tuple[int, list[str]]:
+    """Gate-checked warmup pass over the live AGY account's 5h buckets."""
+    groups = warmup.agy_warmup_groups()
+    if not agy.enabled() or not groups:
+        return 0, []
+    binary = agy._binary()
+    if not binary:
+        return 0, []
+    try:
+        accts = agy.accounts(now, fresh=True)
+    except Exception as exc:
+        log.warning("agy accounts fetch failed: %s", exc)
+        return 0, []
+    account = next((a for a in accts if a.active and a.ok), None)
+    if account is None:
+        return 0, []
+
+    failures = 0
+    known_identities: list[str] = []
+    fetched_at = warmup.parse_iso(account.fetched_at)
+    for group in groups:
+        ident = warmup.agy_identity(account.email, group)
+        known_identities.append(ident)
+        ok, reason = warmup.should_warm_agy(
+            account, group, now, state, fetched_at)
+        if not ok:
+            log.info("skip agy %s (%s): %s", account.email, group, reason)
+            continue
+        warmup.record_attempt(state, ident, now)
+        save_state(state)
+        sent, detail = ping_agy(group, binary)
+        if not sent:
+            failures += 1
+            streak = warmup.record_failure(state, ident, now)
+            save_state(state)
+            log.error("warmup agy %s (%s) failed: %s",
+                      account.email, group, detail)
+            if streak == 1:
+                notify_failure("AI smartbar warmup failed",
+                               f"agy {account.email} ({group}): {detail}")
+            elif streak == warmup.MAX_CONSECUTIVE_FAILURES:
+                notify_failure(
+                    "AI smartbar warmup paused",
+                    f"agy {account.email} ({group}): {streak} failures "
+                    "in a row — paused until tomorrow (see warmup.log)")
+            continue
+        warmup.record_success(state, ident)
+        save_state(state)
+        log.info("pinged agy %s (%s) (%s) — window verified on the next run",
+                 account.email, group, detail)
+    return failures, known_identities
+
+
 def run_once() -> int:
     os.makedirs(CACHE_DIR, exist_ok=True)
     portable.setup_log(LOG_FILE)
@@ -345,6 +467,10 @@ def run_once() -> int:
         return 0
 
     state = load_state()
+    claude_failed = False
+    claude_idents: list[str] | None = None
+    failures = 0
+
     claude = claude_binary()
     if claude is None:
         log.error("claude CLI not found (set SMARTBAR_CLAUDE)")
@@ -357,57 +483,81 @@ def run_once() -> int:
                            "The claude CLI was not found, so accounts are "
                            "not being warmed. Set SMARTBAR_CLAUDE in "
                            "config.env (see warmup.log).")
-        return 1
-    if state.pop("claudeMissingNotified", None):
-        save_state(state)
-    try:
-        snap = cswap.fetch()
-    except CswapError as exc:
-        log.warning("cswap fetch failed: %s", exc)
-        return 1
+        claude_failed = True
+    else:
+        if state.pop("claudeMissingNotified", None):
+            save_state(state)
+        try:
+            snap = cswap.fetch()
+        except CswapError as exc:
+            log.warning("cswap fetch failed: %s", exc)
+            claude_failed = True
+        else:
+            now = datetime.now(timezone.utc)
+            claude_idents = [account_identity(a.email, a.org_uuid)
+                             for a in snap.accounts]
+            for account in snap.accounts:
+                # This account's OWN measurement time, never the snapshot's
+                # display aggregate: cswap refreshes each slot on its own
+                # plan, so one shared stamp both skipped every account
+                # whenever the stamped one happened to be stale, and warmed
+                # accounts whose 5h window was hours old.
+                ok, reason = warmup.should_warm(
+                    account, now, state, warmup.parse_iso(account.fetched_at))
+                if not ok:
+                    log.info("skip #%s %s: %s",
+                             account.number, account.email, reason)
+                    continue
+                ident = account_identity(account.email, account.org_uuid)
+                warmup.record_attempt(state, ident, now)
+                # persist BEFORE the ping: a crash must not re-ping
+                save_state(state)
+                sent, detail = ping(account.number, claude)
+                if not sent:
+                    failures += 1
+                    streak = warmup.record_failure(state, ident, now)
+                    save_state(state)
+                    log.error("warmup #%s %s failed: %s",
+                              account.number, account.email, detail)
+                    # Notify on the first failure of a streak and on the
+                    # giving-up notice; the streak gate silences everything
+                    # in between.
+                    if streak == 1:
+                        notify_failure("AI smartbar warmup failed",
+                                       f"{account.email}: {detail}")
+                    elif streak == warmup.MAX_CONSECUTIVE_FAILURES:
+                        notify_failure(
+                            "AI smartbar warmup paused",
+                            f"{account.email}: {streak} failures in a row — "
+                            "paused until tomorrow (see warmup.log)")
+                    continue
+                warmup.record_success(state, ident)
+                save_state(state)
+                # No immediate re-fetch "verification": cswap serves rows
+                # younger than its 180 s TTL from the store, so the new
+                # window CANNOT be visible yet — the old check logged a false
+                # WARNING for nearly every real success (7 "started" vs 397
+                # "not visible" in the live log). The NEXT run's gate check
+                # is the real verification: it logs "window running" when the
+                # ping took.
+                log.info("pinged #%s %s (%s) — window verified on the next run",
+                         account.number, account.email, detail)
 
     now = datetime.now(timezone.utc)
-    warmup.prune_state(state, [account_identity(a.email, a.org_uuid)
-                               for a in snap.accounts], now)
-    failures = 0
+    agy_failures, agy_idents = _run_agy_warmup(state, now)
 
-    for account in snap.accounts:
-        # This account's OWN measurement time, never the snapshot's display
-        # aggregate: cswap refreshes each slot on its own plan, so one shared
-        # stamp both skipped every account whenever the stamped one happened
-        # to be stale, and warmed accounts whose 5h window was hours old.
-        ok, reason = warmup.should_warm(account, now, state,
-                                        warmup.parse_iso(account.fetched_at))
-        if not ok:
-            log.info("skip #%s %s: %s", account.number, account.email, reason)
-            continue
-        ident = account_identity(account.email, account.org_uuid)
-        warmup.record_attempt(state, ident, now)
-        save_state(state)  # persist BEFORE the ping: a crash must not re-ping
-        sent, detail = ping(account.number, claude)
-        if not sent:
-            failures += 1
-            streak = warmup.record_failure(state, ident, now)
+    if claude_idents is not None or agy_idents:
+        existing = _existing_identities(state)
+        known = set(claude_idents) if claude_idents is not None else {
+            k for k in existing if not k.startswith("agy:")
+        }
+        if agy_idents:
+            known.update(agy_idents)
+        else:
+            known.update(k for k in existing if k.startswith("agy:"))
+        before = json.dumps(state, sort_keys=True)
+        warmup.prune_state(state, known, now)
+        if json.dumps(state, sort_keys=True) != before:
             save_state(state)
-            log.error("warmup #%s %s failed: %s", account.number, account.email, detail)
-            # Notify on the first failure of a streak and on the giving-up
-            # notice; the streak gate silences everything in between.
-            if streak == 1:
-                notify_failure("AI smartbar warmup failed",
-                               f"{account.email}: {detail}")
-            elif streak == warmup.MAX_CONSECUTIVE_FAILURES:
-                notify_failure("AI smartbar warmup paused",
-                               f"{account.email}: {streak} failures in a row — "
-                               "paused until tomorrow (see warmup.log)")
-            continue
-        warmup.record_success(state, ident)
-        save_state(state)
-        # No immediate re-fetch "verification": cswap serves rows younger
-        # than its 180 s TTL from the store, so the new window CANNOT be
-        # visible yet — the old check logged a false WARNING for nearly
-        # every real success (7 "started" vs 397 "not visible" in the live
-        # log). The NEXT run's gate check is the real verification: it
-        # logs "window running" when the ping took.
-        log.info("pinged #%s %s (%s) — window verified on the next run",
-                 account.number, account.email, detail)
-    return 1 if failures else 0
+
+    return 1 if (claude_failed or failures or agy_failures) else 0

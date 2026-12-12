@@ -9,15 +9,33 @@ import Foundation
 @MainActor
 final class AgyStatus: ObservableObject {
     @Published private(set) var accounts: [Account] = []
+    @Published private(set) var isRefreshing = false
+    @Published private(set) var isStale = false
+    @Published private(set) var lastError: String?
+    @Published private(set) var lastRefresh: Date?
     @Published var removeError: String?  // sticky until the next attempt
 
     /// Network-backed CLI poll, so stay conservative; the popover also
     /// refreshes on open (throttled by ifOlderThan). Pinned by tests/test_agy.py.
     static let refreshInterval: TimeInterval = 180
 
+    /// When agy last measured usage — active account first, else first dated
+    /// account (mirror of Snapshot.dataDate).
+    var dataDate: Date? {
+        accounts.first(where: { $0.active })?.fetchedAt
+            ?? accounts.compactMap(\.fetchedAt).first
+    }
+
     private var timer: Timer?
     private var generation = 0  // stamps fetches; a removal supersedes them
     private var lastStarted: Date?
+    private let alerts = GeminiAlertTracker()
+
+    private struct FetchResult {
+        let accounts: [Account]
+        let stale: Bool
+        let error: String
+    }
 
     init() {
         refresh()
@@ -32,14 +50,28 @@ final class AgyStatus: ObservableObject {
         if maxAge > 0, let last = lastStarted,
            Date().timeIntervalSince(last) < maxAge { return }
         lastStarted = Date()
+        isRefreshing = true
         generation += 1
         let current = generation
         Task.detached(priority: .utility) {
-            let fetched = Self.fetchAccounts()
+            let fetched = Self.fetchResult()
             await MainActor.run { [weak self] in
-                guard let self, let fetched,
-                      current == self.generation else { return }
-                if fetched != self.accounts { self.accounts = fetched }
+                guard let self, current == self.generation else { return }
+                self.isRefreshing = false
+                self.lastRefresh = Date()
+                guard let fetched else {
+                    self.isStale = !self.accounts.isEmpty
+                    self.lastError = "last refresh failed; showing old data"
+                    return
+                }
+                if fetched.accounts != self.accounts {
+                    self.accounts = fetched.accounts
+                }
+                self.isStale = fetched.stale
+                self.lastError = fetched.error.isEmpty ? nil : fetched.error
+                for alert in self.alerts.check(self.accounts) {
+                    UsageStore.notify(title: alert.title, body: alert.body)
+                }
             }
         }
     }
@@ -52,6 +84,7 @@ final class AgyStatus: ObservableObject {
         removeError = nil
         accounts.removeAll { $0.email == email }
         generation += 1
+        isRefreshing = false
         Task.detached(priority: .userInitiated) {
             let failure = AccountRemoval.remove(provider: "agy",
                                                 identifier: email)
@@ -64,11 +97,11 @@ final class AgyStatus: ObservableObject {
 
     /// nil = helper unavailable (missing checkout, bad JSON); keep the
     /// last-good list rather than blanking the tab on a hiccup.
-    nonisolated private static func fetchAccounts() -> [Account]? {
+    nonisolated private static func fetchResult() -> FetchResult? {
         guard let raw = Launcher.json(["--agy", "--json"]),
               let rows = raw["accounts"] as? [[String: Any]]
         else { return nil }
-        return rows.enumerated().map { index, row in
+        let accounts = rows.enumerated().map { index, row in
             let metrics = (row["metrics"] as? [[String: Any]] ?? []).map {
                 metric in
                 Metric(key: metric["key"] as? String ?? "?",
@@ -92,5 +125,8 @@ final class AgyStatus: ObservableObject {
             account.stateTextOverride = row["stateText"] as? String ?? ""
             return account
         }
+        let stale = raw["stale"] as? Bool ?? false
+        let error = raw["error"] as? String ?? ""
+        return FetchResult(accounts: accounts, stale: stale, error: error)
     }
 }

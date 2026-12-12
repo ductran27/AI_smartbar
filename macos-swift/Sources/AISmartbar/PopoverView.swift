@@ -395,28 +395,28 @@ struct PopoverView: View {
     }
 
     private func header(_ proxy: ScrollViewProxy) -> some View {
-        HStack(spacing: 10) {
+        let refreshBusy = store.isRefreshing
+            || (selectedProvider == "agy" && agy.isRefreshing)
+        return HStack(spacing: 10) {
             Text("AI smartbar")
                 .font(.system(size: 16.5, weight: .semibold))
                 .foregroundStyle(palette.text)
-            // Both describe cswap's Claude poll, so they stay off the other
-            // tabs: the OpenAI cards carry their own "Usage measured" hover,
-            // and a failed Claude poll says nothing about OpenAI or System.
-            // Measurement time: when cswap read the usage API, not when we
-            // last ran cswap (its store may serve older data). No poll-time
-            // fallback — with no measurement at all, print nothing.
-            if selectedProvider == "claude", let updated = store.snapshot?.dataDate {
+            // Measurement time for the active provider tab (Claude via cswap,
+            // Gemini via agy): when usage was actually read, not when we last
+            // polled. OpenAI cards carry their own "Usage measured" hover, and
+            // System has no usage measurement.
+            if let updated = headerUpdatedDate {
                 Text("Updated \(updated.formatted(date: .omitted, time: .shortened))")
                     .font(.system(size: 12.5))
                     .foregroundStyle(palette.textTertiary)
                     .lineLimit(1)
-                    .help(freshnessHelp)
+                    .help(headerFreshnessHelp)
             }
-            if selectedProvider == "claude" && store.isStale {
+            if headerIsStale {
                 Image(systemName: "wifi.slash")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(palette.warning)
-                    .help(store.lastError ?? "last refresh failed; showing old data")
+                    .help(headerStaleError ?? "last refresh failed; showing old data")
             }
             Spacer()
             // One card per press, for a pointer that cannot scroll
@@ -433,10 +433,10 @@ struct PopoverView: View {
                     openai.refresh()
                     agy.refresh()
                 } label: {
-                    headerIcon("arrow.clockwise.circle")
+                    headerIcon("arrow.clockwise.circle", enabled: !refreshBusy)
                 }
                 .buttonStyle(.borderless)
-                .disabled(store.isRefreshing)
+                .disabled(refreshBusy)
                 .help("Refresh now")
                 .accessibilityLabel("Refresh now")
                 AppOptionsMenu()
@@ -445,6 +445,27 @@ struct PopoverView: View {
             // the box's empty half so the last circle's edge lands on the
             // cards' edge below it. Only the target overhangs the margin.
             .padding(.trailing, -(35 - 17.5) / 2)
+        }
+    }
+
+    private var headerUpdatedDate: Date? {
+        switch selectedProvider {
+        case "claude": return store.snapshot?.dataDate
+        case "agy": return agy.dataDate
+        default: return nil
+        }
+    }
+
+    private var headerIsStale: Bool {
+        (selectedProvider == "claude" && store.isStale)
+            || (selectedProvider == "agy" && agy.isStale)
+    }
+
+    private var headerStaleError: String? {
+        switch selectedProvider {
+        case "claude": return store.lastError
+        case "agy": return agy.lastError
+        default: return nil
         }
     }
 
@@ -484,13 +505,22 @@ struct PopoverView: View {
         .accessibilityLabel(title)
     }
 
-    private var freshnessHelp: String {
+    private var headerFreshnessHelp: String {
         var parts: [String] = []
-        if let measured = store.snapshot?.dataDate {
-            parts.append("Usage measured \(measured.formatted(date: .omitted, time: .standard))")
-        }
-        if let polled = store.lastRefresh {
-            parts.append("cswap polled \(polled.formatted(date: .omitted, time: .standard))")
+        if selectedProvider == "agy" {
+            if let measured = agy.dataDate {
+                parts.append("Usage measured \(measured.formatted(date: .omitted, time: .standard))")
+            }
+            if let polled = agy.lastRefresh {
+                parts.append("agy polled \(polled.formatted(date: .omitted, time: .standard))")
+            }
+        } else {
+            if let measured = store.snapshot?.dataDate {
+                parts.append("Usage measured \(measured.formatted(date: .omitted, time: .standard))")
+            }
+            if let polled = store.lastRefresh {
+                parts.append("cswap polled \(polled.formatted(date: .omitted, time: .standard))")
+            }
         }
         return parts.isEmpty ? "No data yet" : parts.joined(separator: " · ")
     }

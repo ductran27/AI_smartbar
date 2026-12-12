@@ -777,7 +777,8 @@ def _system_view(shapes, hits, s, system, top, hover, confirm):
 def build(snapshot, *, version="", pending_version="", blocked_reason="",
           fetched_at="", stale=False, error="", now=None, hover="",
           provider="", confirm="", action_error="", refreshing=False,
-          stale_reason="", scheme=t.DARK, system=None) -> t.Layout:
+          stale_reason="", scheme=t.DARK, system=None,
+          agy_stale=False, agy_stale_reason="") -> t.Layout:
     """Positioned primitives + hit rects for the whole popover.
 
     `scheme` is the appearance to paint — a t.Scheme, or the name of one
@@ -816,56 +817,6 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
     shapes, hits = [], []
     right = t.WIDTH - t.PAD
 
-    head_cy = t.PAD + t.HEADER_H / 2
-    title = "AI smartbar"
-    shapes.append(t.Label(t.PAD, head_cy, title, size=t.SIZE_TITLE,
-                          bold=True, color=s.text))
-    updated = updated_label(fetched_at, now)
-    # Both offsets below are DERIVED from the module's own text_width()
-    # estimate, never hardcoded — popover_layout has no font engine, so an
-    # estimate is the only width it can know, and deriving the "stale"
-    # marker's position from that SAME estimate (rather than the
-    # renderer's real, narrower measurement) keeps the two offsets
-    # consistent with EACH OTHER even though neither matches cairo exactly.
-    updated_x = (t.PAD + t.text_width(title, t.SIZE_TITLE, bold=True)
-                 + t.HEADER_LABEL_GAP)
-    if updated:
-        shapes.append(t.Label(updated_x, head_cy, updated,
-                              size=t.SIZE_CAPTION, color=s.text_tertiary))
-    if stale:
-        stale_x = (updated_x + t.text_width(updated, t.SIZE_CAPTION)
-                   + t.HEADER_LABEL_GAP)
-        shapes.append(t.Label(stale_x, head_cy, "stale", size=t.SIZE_CAPTION,
-                              color=s.warning))
-        # Non-action hit (see t.Hit) purely so a front-end can show WHY on
-        # hover — mirrors store.lastError on PopoverView.header's
-        # stale-icon .help().
-        stale_w = t.text_width("stale", t.SIZE_CAPTION)
-        hits.append(t.Hit("stale", stale_x, head_cy - t.ICON_BUTTON_W / 2,
-                          stale_w, t.ICON_BUTTON_W,
-                          tooltip=(stale_reason
-                                  or "last refresh failed; showing old data")))
-    for name, offset in (("quit", 0.0), ("refresh", t.ICON_BUTTON_W)):
-        cx = right - offset - t.ICON_BUTTON_W / 2
-        # Refreshing dims the glyph AND disables its hit (mirrors
-        # .disabled(store.isRefreshing) on PopoverView.header's refresh
-        # button) so a second click while a fetch is in flight cannot
-        # queue another.
-        busy = refreshing and name == "refresh"
-        # Header chrome sits a step back from the content it frames — the
-        # cards are what you came to read — and brightens to full ink only
-        # under the pointer. The old "pure white on hover" was a dark-only
-        # literal: on a light scheme it would have hovered to invisible.
-        color = (s.text_tertiary if busy
-                 else s.text if hover == name else s.text_secondary)
-        shapes.append(t.Glyph(name, cx, head_cy, t.SIZE_ICON, color))
-        tip = "Refresh now" if name == "refresh" else "Quit AI smartbar"
-        hits.append(t.Hit(name, cx - t.ICON_BUTTON_W / 2,
-                          head_cy - t.ICON_BUTTON_W / 2,
-                          t.ICON_BUTTON_W, t.ICON_BUTTON_W,
-                          enabled=not busy, tooltip=tip))
-
-    cursor = t.PAD + t.HEADER_H + t.SECTION_GAP
     accounts = list(snapshot.accounts) if snapshot is not None else []
     openai = list(getattr(snapshot, "openai", []) or []) if snapshot else []
     agy_accounts = list(getattr(snapshot, "agy", []) or []) if snapshot else []
@@ -903,6 +854,74 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
         selected = "system"
     else:
         selected = "claude"
+
+    if selected == "agy":
+        active_agy = next(
+            (a for a in agy_accounts
+             if a.active and getattr(a, "fetched_at", "")),
+            None)
+        first_agy = next(
+            (a for a in agy_accounts if getattr(a, "fetched_at", "")),
+            None)
+        header_fetched_at = (active_agy.fetched_at if active_agy
+                             else first_agy.fetched_at if first_agy else "")
+        header_stale = bool(agy_stale)
+        header_stale_reason = agy_stale_reason
+    else:
+        header_fetched_at = fetched_at
+        header_stale = stale
+        header_stale_reason = stale_reason
+
+    head_cy = t.PAD + t.HEADER_H / 2
+    title = "AI smartbar"
+    shapes.append(t.Label(t.PAD, head_cy, title, size=t.SIZE_TITLE,
+                          bold=True, color=s.text))
+    updated = updated_label(header_fetched_at, now)
+    # Both offsets below are DERIVED from the module's own text_width()
+    # estimate, never hardcoded — popover_layout has no font engine, so an
+    # estimate is the only width it can know, and deriving the "stale"
+    # marker's position from that SAME estimate (rather than the
+    # renderer's real, narrower measurement) keeps the two offsets
+    # consistent with EACH OTHER even though neither matches cairo exactly.
+    updated_x = (t.PAD + t.text_width(title, t.SIZE_TITLE, bold=True)
+                 + t.HEADER_LABEL_GAP)
+    if updated:
+        shapes.append(t.Label(updated_x, head_cy, updated,
+                              size=t.SIZE_CAPTION, color=s.text_tertiary))
+    if header_stale:
+        stale_x = (updated_x + t.text_width(updated, t.SIZE_CAPTION)
+                   + t.HEADER_LABEL_GAP)
+        shapes.append(t.Label(stale_x, head_cy, "stale", size=t.SIZE_CAPTION,
+                              color=s.warning))
+        # Non-action hit (see t.Hit) purely so a front-end can show WHY on
+        # hover — mirrors store.lastError / agy.lastError on PopoverView.header's
+        # stale-icon .help().
+        stale_w = t.text_width("stale", t.SIZE_CAPTION)
+        hits.append(t.Hit("stale", stale_x, head_cy - t.ICON_BUTTON_W / 2,
+                          stale_w, t.ICON_BUTTON_W,
+                          tooltip=(header_stale_reason
+                                   or "last refresh failed; showing old data")))
+    for name, offset in (("quit", 0.0), ("refresh", t.ICON_BUTTON_W)):
+        cx = right - offset - t.ICON_BUTTON_W / 2
+        # Refreshing dims the glyph AND disables its hit (mirrors
+        # .disabled(store.isRefreshing) on PopoverView.header's refresh
+        # button) so a second click while a fetch is in flight cannot
+        # queue another.
+        busy = refreshing and name == "refresh"
+        # Header chrome sits a step back from the content it frames — the
+        # cards are what you came to read — and brightens to full ink only
+        # under the pointer. The old "pure white on hover" was a dark-only
+        # literal: on a light scheme it would have hovered to invisible.
+        color = (s.text_tertiary if busy
+                 else s.text if hover == name else s.text_secondary)
+        shapes.append(t.Glyph(name, cx, head_cy, t.SIZE_ICON, color))
+        tip = "Refresh now" if name == "refresh" else "Quit AI smartbar"
+        hits.append(t.Hit(name, cx - t.ICON_BUTTON_W / 2,
+                          head_cy - t.ICON_BUTTON_W / 2,
+                          t.ICON_BUTTON_W, t.ICON_BUTTON_W,
+                          enabled=not busy, tooltip=tip))
+
+    cursor = t.PAD + t.HEADER_H + t.SECTION_GAP
     if len(tabs) >= 2:
         # The tab row is part of the header block, not a section of its
         # own, so it sits TAB_TOP_GAP under the title instead of a full

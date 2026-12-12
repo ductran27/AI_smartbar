@@ -224,8 +224,9 @@ EOF
 | `SMARTBAR_RED` | 90 | Turn dark red + notify at or above this % used |
 | `SMARTBAR_PLANS` | on | `off` hides subscription badges |
 | `SMARTBAR_OPENAI` | on | `off` hides the ChatGPT/Codex tab |
-| `SMARTBAR_AGY` | on | `off` hides the Antigravity CLI (AGY) tab |
+| `SMARTBAR_AGY` | on | `off` hides the Antigravity CLI (Gemini) tab |
 | `SMARTBAR_AGY_INTERVAL` | 180 | Minimum seconds between background `agy` polls (min 30) |
+| `SMARTBAR_WARMUP_AGY` | on | Gemini warmup groups: `on` (both), `gemini`, `3p`/`claude`, or `off` |
 | `SMARTBAR_SYSMON` | on | `off` hides the System tab |
 | `SMARTBAR_SYSMON_AUTOKILL` | off | `on` auto-kills junk orphans after 5 min |
 | `SMARTBAR_UPDATE` | on | `off` disables self-updating |
@@ -236,6 +237,8 @@ EOF
 | `SMARTBAR_CLAUDE` | – | Path override for claude CLI |
 | `SMARTBAR_CODEX_HOME` | ~/.codex | Where Codex CLI keeps its files |
 | `SMARTBAR_AGY_BIN` | – | Path override for `agy` CLI binary |
+| `SMARTBAR_WARMUP_AGY_GEMINI_MODEL` | – | Model override for Gemini-group warmup pings |
+| `SMARTBAR_WARMUP_AGY_3P_MODEL` | – | Model override for Claude-group warmup pings via `agy` |
 
 ### Settings that survive an update
 
@@ -353,7 +356,7 @@ Bumps the version, commits, pushes to `main`, then creates and pushes the `vX.Y.
 
 The Claude 5-hour window starts at your **first message** — keeping one running means resets come as early as possible.
 
-The warmup agent checks every 10 minutes. For every registered account whose 5h window is idle, it sends one minimal ping (`claude -p "."`) via `cswap run` — just enough to start the window.
+The warmup agent checks every 10 minutes. For every registered Claude account whose 5h window is idle, it sends one minimal ping (`claude -p "."`) via `cswap run` — just enough to start the window. When `agy` is installed and signed in, it also warms idle 5h windows for the active Gemini account (both Gemini and Claude groups by default; configure via `SMARTBAR_WARMUP_AGY`).
 
 ```bash
 # Opt in (macOS):

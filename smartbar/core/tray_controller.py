@@ -311,6 +311,7 @@ class TrayController:
             log.exception("could not add device counts, plans or ChatGPT accounts")
         try:
             snap.agy = agy.accounts()
+            snap.agy_error = agy.last_error()
         except Exception:
             log.exception("could not add AGY accounts")
 

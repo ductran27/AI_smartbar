@@ -158,6 +158,7 @@ class Snapshot:
     # and the icon. UIs compose the tabs.
     openai: list = field(default_factory=list)
     agy: list = field(default_factory=list)
+    agy_error: str = ""
 
     @property
     def active_account(self):

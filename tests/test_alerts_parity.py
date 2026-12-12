@@ -23,6 +23,7 @@ import smartbar
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(smartbar.__file__)))
 SWIFT_DIR = os.path.join(REPO, "macos-swift", "Sources", "AISmartbar")
 USAGE_STORE_SOURCE = os.path.join(SWIFT_DIR, "UsageStore.swift")
+GEMINI_ALERTS_SOURCE = os.path.join(SWIFT_DIR, "GeminiAlerts.swift")
 
 
 def _read(path: str) -> str:
@@ -53,6 +54,23 @@ class TestLockoutAlertEscalationParity(SwiftPresent):
         body_start = text.index("func checkAlerts")
         body = text[body_start:body_start + 2000]
         self.assertIn("No other account available", body)
+
+
+class TestGeminiAlertsParity(SwiftPresent):
+    def test_gemini_alerts_file_exists(self):
+        self.assertTrue(
+            os.path.exists(GEMINI_ALERTS_SOURCE),
+            "expected GeminiAlerts.swift to exist beside UsageStore.swift",
+        )
+
+    def test_gemini_alerts_shares_window_identity(self):
+        text = _read(GEMINI_ALERTS_SOURCE)
+        self.assertIn("UsageStore.windowIdentity", text)
+
+    def test_gemini_alerts_matches_title_and_body_wording(self):
+        text = _read(GEMINI_ALERTS_SOURCE)
+        self.assertIn('"Gemini: ', text)
+        self.assertIn('"Account: ', text)
 
 
 if __name__ == "__main__":

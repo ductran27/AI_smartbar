@@ -8,6 +8,9 @@ the user's real ~/.cache/ai-smartbar/warmup.log.
 
 - SMARTBAR_PRESENCE=off: no test can write to the real remote by accident.
   Tests that exercise enabled() pop or overwrite the variable themselves.
+- SMARTBAR_WARMUP_AGY=off: existing Claude warmup tests never invoke a real
+  `agy` CLI installed on the developer's machine. Tests for AGY warmup set
+  SMARTBAR_WARMUP_AGY explicitly.
 - SMARTBAR_CACHE_DIR / SMARTBAR_CONFIG_DIR: a per-run temp sandbox, so
   module-level constants (LOG_FILE, STATE_FILE, …) frozen at import time
   point somewhere disposable. Explicitly exported values win — a developer
@@ -21,6 +24,7 @@ import shutil
 import tempfile
 
 os.environ.setdefault("SMARTBAR_PRESENCE", "off")
+os.environ.setdefault("SMARTBAR_WARMUP_AGY", "off")
 
 _SANDBOX = None
 if not os.environ.get("SMARTBAR_CACHE_DIR") \

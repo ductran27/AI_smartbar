@@ -35,24 +35,38 @@ class Alert:
 
 class AlertManager:
     def __init__(self):
-        self._fired = {}  # (account_number, metric_key) -> window identity
+        self._fired = {}  # (account_number, metric_key) or ("agy", email, metric_key) -> window identity
 
     def check(self, snapshot):
         alerts = []
-        account = snapshot.active_account
-        if account is None:
-            return alerts
         threshold = red_threshold()
-        for metric in account.metrics:
-            key = (account.number, metric.key)
-            if metric.pct >= threshold:
-                window = window_identity(metric.resets_at)
-                if self._fired.get(key) == window:
-                    continue  # already fired for this window
-                self._fired[key] = window
-                alerts.append(self._build(snapshot, metric))
-            else:
-                self._fired.pop(key, None)  # re-arm after reset
+        account = snapshot.active_account
+        if account is not None:
+            for metric in account.metrics:
+                key = (account.number, metric.key)
+                if metric.pct >= threshold:
+                    window = window_identity(metric.resets_at)
+                    if self._fired.get(key) == window:
+                        continue  # already fired for this window
+                    self._fired[key] = window
+                    alerts.append(self._build(snapshot, metric))
+                else:
+                    self._fired.pop(key, None)  # re-arm after reset
+        agy_account = next(
+            (a for a in (getattr(snapshot, "agy", None) or []) if a.active and a.ok),
+            None,
+        )
+        if agy_account is not None:
+            for metric in agy_account.metrics:
+                key = ("agy", agy_account.email, metric.key)
+                if metric.pct >= threshold:
+                    window = window_identity(metric.resets_at)
+                    if self._fired.get(key) == window:
+                        continue  # already fired for this window
+                    self._fired[key] = window
+                    alerts.append(self._build_agy(agy_account, metric))
+                else:
+                    self._fired.pop(key, None)  # re-arm after reset
         return alerts
 
     def _build(self, snapshot, metric):
@@ -70,4 +84,14 @@ class AlertManager:
                          f"({used_pct(w.pct)}% used)")
         else:
             lines.append("No other account available — you're on your own until this resets.")
+        return Alert(title=title, body="\n".join(lines))
+
+    def _build_agy(self, account, metric):
+        title = f"Gemini: {metric.label} — {used_pct(metric.pct)}% used"
+        lines = []
+        countdown = remaining_text(metric.resets_at) or metric.countdown
+        if countdown:
+            lines.append(f"Resets in {countdown}.")
+        if account.email:
+            lines.append(f"Account: {account.email}")
         return Alert(title=title, body="\n".join(lines))

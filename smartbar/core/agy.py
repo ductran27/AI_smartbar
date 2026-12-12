@@ -38,6 +38,14 @@ class _ProbeError(Exception):
     """Transient CLI/network/parse failure — keep the last-good cache."""
 
 
+_last_error: str = ""
+
+
+def last_error() -> str:
+    """Last transient probe error from `agy`, or "" when the last poll succeeded."""
+    return _last_error
+
+
 def enabled() -> bool:
     """False when SMARTBAR_AGY=off — hides the tab and skips all calls."""
     return os.environ.get("SMARTBAR_AGY", "").strip().lower() != "off"
@@ -275,28 +283,32 @@ def _poll_due(reg: dict, now, fresh: bool) -> bool:
     return (now - last).total_seconds() >= poll_interval()
 
 
-def _sync(now, *, fresh: bool = False) -> dict:
+def _sync_with_status(now, *, fresh: bool = False) -> tuple[dict, str]:
     """Fold the live `agy` login + quota usage into the local registry.
 
-    Returns the registry dict. On any transient probe error (offline, timeout,
+    Returns `(reg, error)`. On any transient probe error (offline, timeout,
     CLI error), preserves the last-good registry untouched so the tab does not
-    flash empty on a hiccup.
+    flash empty on a hiccup, and surfaces the error for stale indicators.
     """
+    global _last_error
     reg = _load_registry()
     if not _poll_due(reg, now, fresh):
-        return reg
+        return reg, _last_error
     exe = _binary()
     if not exe:
-        return reg
+        _last_error = ""
+        return reg, ""
 
     before = json.dumps(reg, sort_keys=True)
     known = set(reg.get("accounts") or {})
     now_iso = _iso(now.timestamp())
+    probe_error = ""
 
     try:
         email = login(exe)
-    except _ProbeError:
-        return reg
+    except _ProbeError as exc:
+        _last_error = str(exc)
+        return reg, _last_error
 
     if email:
         if reg.get("active") != email:
@@ -308,10 +320,10 @@ def _sync(now, *, fresh: bool = False) -> dict:
             email, {"lastSeen": now_iso})
         try:
             metrics = fetch_usage(exe, now=now)
-        except _ProbeError:
+        except _ProbeError as exc:
             # Login succeeded even if usage failed — keep existing metrics
             # if any, and don't stamp lastPolledAt so the next poll retries.
-            pass
+            probe_error = str(exc)
         else:
             if metrics:
                 entry["metrics"] = metrics
@@ -335,7 +347,13 @@ def _sync(now, *, fresh: bool = False) -> dict:
             _save_registry(reg)
         except OSError:
             pass
-    return reg
+    _last_error = probe_error
+    return reg, probe_error
+
+
+def _sync(now, *, fresh: bool = False) -> dict:
+    """Fold the live `agy` login + quota usage into the local registry."""
+    return _sync_with_status(now, fresh=fresh)[0]
 
 
 _GROUP_RANK = {"gemini": 0, "3p": 1}
@@ -381,9 +399,11 @@ def accounts(now=None, *, fresh: bool = False) -> list:
     (signed-out, read-only) accounts by last-seen. [] when disabled or when
     this machine has never seen an agy login."""
     if not enabled():
+        global _last_error
+        _last_error = ""
         return []
     now = now or datetime.now(timezone.utc)
-    reg = _sync(now, fresh=fresh)
+    reg, _ = _sync_with_status(now, fresh=fresh)
     entries = reg.get("accounts") or {}
     active_email = reg.get("active") or ""
     ordered = [(active_email, True)] if active_email in entries else []
@@ -397,7 +417,8 @@ def accounts(now=None, *, fresh: bool = False) -> list:
         account = model.Account(
             number=number, email=email, active=is_active, ok=is_active,
             status="ok" if is_active else "signed_out",
-            metrics=_rows(entry, is_active, now))
+            metrics=_rows(entry, is_active, now),
+            fetched_at=entry.get("measuredAt") or "")
         account.plan = entry.get("plan") or ""
         account.provider = "agy"
         out.append(account)
@@ -407,15 +428,24 @@ def accounts(now=None, *, fresh: bool = False) -> list:
 def payload(now=None, *, fresh: bool = True) -> dict:
     """The `--agy --json` body: FINAL display data, Swift maps nothing."""
     accts = accounts(now, fresh=fresh)
-    entries = _load_registry().get("accounts") or {}
-    return {"accounts": [{
-        "email": account.email,
-        "plan": account.plan,
-        "active": account.active,
-        "status": account.status,
-        "stateText": model.state_text(account),
-        "updatedAt": entries.get(account.email, {}).get("measuredAt", ""),
-        "metrics": [{"key": m.key, "label": m.label, "short": m.short,
-                     "detail": m.detail, "pct": m.pct, "resetsAt": m.resets_at}
-                    for m in account.metrics],
-    } for account in accts]}
+    err = last_error()
+    active = next((a for a in accts if a.active and a.fetched_at), None)
+    first_dated = next((a for a in accts if a.fetched_at), None)
+    updated_at = (active.fetched_at if active
+                  else first_dated.fetched_at if first_dated else "")
+    return {
+        "accounts": [{
+            "email": account.email,
+            "plan": account.plan,
+            "active": account.active,
+            "status": account.status,
+            "stateText": model.state_text(account),
+            "updatedAt": account.fetched_at,
+            "metrics": [{"key": m.key, "label": m.label, "short": m.short,
+                         "detail": m.detail, "pct": m.pct, "resetsAt": m.resets_at}
+                        for m in account.metrics],
+        } for account in accts],
+        "updatedAt": updated_at,
+        "stale": bool(err and accts),
+        "error": err,
+    }

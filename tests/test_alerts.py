@@ -104,5 +104,120 @@ class TestAlerts(unittest.TestCase):
         self.assertEqual(len(alerts), 1)
 
 
+def agy_snap(pct, resets="r1", *, active=True, ok=True,
+             email="dev@example.com", key="gemini:5h", label="Gemini 5h",
+             countdown="1h 12m", claude_pct=None):
+    agy_accounts = [model.Account(
+        number=1, email=email, active=active, ok=ok,
+        status="ok" if ok else "signed_out", provider="agy",
+        metrics=[model.Metric(
+            key=key, label=label, short="G5", pct=pct,
+            resets_at=resets, countdown=countdown,
+        )],
+    )]
+    claude_accounts = []
+    if claude_pct is not None:
+        claude_accounts.append(model.Account(
+            number=1, email="a@x.com", active=True,
+            metrics=[model.Metric(
+                key="5h", label="5h", short="5h", pct=claude_pct,
+                resets_at="c1", countdown="2h 0m",
+            )],
+        ))
+    return model.Snapshot(accounts=claude_accounts, agy=agy_accounts)
+
+
+class TestGeminiAlerts(unittest.TestCase):
+    def setUp(self):
+        os.environ.pop("SMARTBAR_TEST_THRESHOLD", None)
+        self.mgr = AlertManager()
+
+    def tearDown(self):
+        os.environ.pop("SMARTBAR_TEST_THRESHOLD", None)
+
+    def test_fires_once_at_threshold(self):
+        alerts = self.mgr.check(agy_snap(92))
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0].title, "Gemini: Gemini 5h — 92% used")
+        self.assertEqual(
+            alerts[0].body, "Resets in 1h 12m.\nAccount: dev@example.com")
+        # Held on subsequent checks within the same window.
+        self.assertEqual(self.mgr.check(agy_snap(95)), [])
+
+    def test_rearm_on_drop_below(self):
+        self.assertEqual(len(self.mgr.check(agy_snap(92))), 1)
+        self.assertEqual(self.mgr.check(agy_snap(10)), [])
+        self.assertEqual(len(self.mgr.check(agy_snap(91))), 1)
+
+    def test_rearm_on_new_reset_window(self):
+        self.assertEqual(len(self.mgr.check(agy_snap(92, resets="r1"))), 1)
+        alerts = self.mgr.check(agy_snap(94, resets="r2"))
+        self.assertEqual(len(alerts), 1)
+
+    def test_subsecond_resets_at_drift_does_not_refire(self):
+        self.assertEqual(
+            len(self.mgr.check(
+                agy_snap(92, resets="2026-08-24T17:00:00.617540+00:00"))),
+            1)
+        self.assertEqual(
+            self.mgr.check(
+                agy_snap(93, resets="2026-08-24T17:00:00.275084+00:00")),
+            [])
+        # Across a minute boundary inside the same 5-minute bucket.
+        self.assertEqual(
+            self.mgr.check(
+                agy_snap(94, resets="2026-08-24T16:59:59.912345+00:00")),
+            [])
+        # A genuinely new window hours later still refires.
+        self.assertEqual(
+            len(self.mgr.check(
+                agy_snap(91, resets="2026-08-24T22:00:00+00:00"))),
+            1)
+
+    def test_ignores_signed_out_or_not_ok_accounts(self):
+        self.assertEqual(self.mgr.check(agy_snap(95, active=False, ok=True)), [])
+        self.assertEqual(self.mgr.check(agy_snap(95, active=True, ok=False)), [])
+        self.assertEqual(self.mgr.check(agy_snap(95, active=False, ok=False)), [])
+
+    def test_fires_independently_alongside_claude_alerts(self):
+        alerts = self.mgr.check(agy_snap(92, claude_pct=93))
+        self.assertEqual(len(alerts), 2)
+        self.assertTrue(alerts[0].title.startswith("Claude: "))
+        self.assertTrue(alerts[1].title.startswith("Gemini: "))
+        # Both are held on the next poll.
+        self.assertEqual(self.mgr.check(agy_snap(94, claude_pct=95)), [])
+        # Dropping only Gemini re-arms Gemini without re-firing Claude.
+        self.assertEqual(self.mgr.check(agy_snap(20, claude_pct=95)), [])
+        again = self.mgr.check(agy_snap(91, claude_pct=95))
+        self.assertEqual(len(again), 1)
+        self.assertTrue(again[0].title.startswith("Gemini: "))
+
+    def test_exact_title_and_body_formatting(self):
+        from datetime import datetime, timedelta, timezone
+        resets = (datetime.now(timezone.utc)
+                  + timedelta(hours=2, minutes=30, seconds=30)).isoformat()
+        alerts = self.mgr.check(agy_snap(
+            96.4, resets=resets, email="user@acme.com",
+            key="3p:7d", label="Claude 7d", countdown="stale",
+        ))
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0].title, "Gemini: Claude 7d — 96% used")
+        self.assertEqual(
+            alerts[0].body, "Resets in 2h 30m.\nAccount: user@acme.com")
+
+        # Empty countdown and email omit those lines cleanly.
+        mgr2 = AlertManager()
+        bare = mgr2.check(agy_snap(90, resets="", countdown="", email=""))
+        self.assertEqual(len(bare), 1)
+        self.assertEqual(bare[0].title, "Gemini: Gemini 5h — 90% used")
+        self.assertEqual(bare[0].body, "")
+
+    def test_respects_test_threshold_env(self):
+        os.environ["SMARTBAR_TEST_THRESHOLD"] = "70"
+        alerts = self.mgr.check(agy_snap(75))
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0].title, "Gemini: Gemini 5h — 75% used")
+
+
 if __name__ == "__main__":
     unittest.main()
