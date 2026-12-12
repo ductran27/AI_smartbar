@@ -10,9 +10,11 @@ import Foundation
 final class AgyStatus: ObservableObject {
     @Published private(set) var accounts: [Account] = []
     @Published private(set) var isRefreshing = false
+    @Published private(set) var switchInFlight = false
     @Published private(set) var isStale = false
     @Published private(set) var lastError: String?
     @Published private(set) var lastRefresh: Date?
+    @Published var switchError: String?  // sticky until the next attempt
     @Published var removeError: String?  // sticky until the next attempt
 
     /// Network-backed CLI poll, so stay conservative; the popover also
@@ -76,6 +78,32 @@ final class AgyStatus: ObservableObject {
         }
     }
 
+    /// Activate a switchable AGY card via the configured companion switcher.
+    /// Optimistic: ACTIVE moves now; the refresh afterwards is the truth.
+    func switchTo(_ email: String) {
+        guard !switchInFlight,
+              let target = accounts.first(where: { $0.email == email }),
+              !target.active, target.switchable else { return }
+        switchError = nil
+        switchInFlight = true
+        accounts = accounts.map { acct in
+            var copy = acct
+            copy.active = (copy.email == email)
+            return copy
+        }
+        generation += 1
+        isRefreshing = false
+        Task.detached(priority: .userInitiated) {
+            let failure = Self.runSwitch(email)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.switchInFlight = false
+                if let failure { self.switchError = "Switch failed: \(failure)" }
+                self.refresh()
+            }
+        }
+    }
+
     /// Remove a remembered (signed-out) AGY card. Optimistic: the card
     /// disappears now; the refresh afterwards is the truth.
     func remove(_ email: String) {
@@ -123,10 +151,20 @@ final class AgyStatus: ObservableObject {
             account.provider = "agy"
             account.plan = row["plan"] as? String ?? ""
             account.stateTextOverride = row["stateText"] as? String ?? ""
+            account.switchable = row["switchable"] as? Bool ?? false
             return account
         }
         let stale = raw["stale"] as? Bool ?? false
         let error = raw["error"] as? String ?? ""
         return FetchResult(accounts: accounts, stale: stale, error: error)
+    }
+
+    nonisolated private static func runSwitch(_ email: String) -> String? {
+        guard let raw = Launcher.json(["--switch-agy", email]) else {
+            return "could not run switcher helper"
+        }
+        if raw["ok"] as? Bool == true { return nil }
+        let msg = (raw["error"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return msg.isEmpty ? "switch failed" : msg
     }
 }

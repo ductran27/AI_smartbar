@@ -187,8 +187,9 @@ struct Account: Identifiable, Equatable {
     // no switch button and must not borrow the Claude plan badge or device
     // count for the same address (pinned by TestOpenAIParity).
     var provider: String = "claude"
-    var plan: String = ""              // OpenAI cards carry their badge inline
+    var plan: String = ""              // OpenAI/AGY cards carry their badge inline
     var stateTextOverride: String = "" // display text computed by Python
+    var switchable: Bool = false       // true when a switcher can activate this card
 
     var id: Int { number }
 

@@ -139,4 +139,16 @@ final class GeminiAlertsTests: XCTestCase {
             GeminiAlert(title: "Gemini: Gemini 5h — 90% used", body: ""),
         ])
     }
+
+    func testSuggestsBestSwitchableGeminiAccount() {
+        let tracker = GeminiAlertTracker()
+        let active = agyAccount(pct: 92, email: "a@x.com")[0]
+        var alt = agyAccount(pct: 20, active: false, email: "free@x.com")[0]
+        alt.number = 2
+        alt.switchable = true
+        let alerts = tracker.check([active, alt], threshold: 90)
+        XCTAssertEqual(alerts.count, 1)
+        XCTAssertTrue(alerts[0].body.contains("Best switch: free@x.com (20% used)"),
+                      alerts[0].body)
+    }
 }

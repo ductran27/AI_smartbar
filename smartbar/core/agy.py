@@ -28,6 +28,8 @@ DEFAULT_POLL_INTERVAL = 180.0
 MIN_POLL_INTERVAL = 30.0
 LOGIN_TIMEOUT = 10
 USAGE_TIMEOUT = 25
+SWITCHER_TIMEOUT = 15
+SWITCH_TIMEOUT = 25
 
 _SHELL_REPARSED_EXTS = (".bat", ".cmd")
 # `Signed in as user@example.com (Google OAuth).`
@@ -84,6 +86,100 @@ def _binary() -> str | None:
         if os.path.exists(path):
             return _reject_shell_reparse(path)
     return None
+
+
+def switcher_binary() -> str | None:
+    """Optional external switcher CLI from SMARTBAR_AGY_SWITCHER, or None.
+
+    AI smartbar itself stays credential-free: switching Gemini/agy accounts is
+    delegated to a user-configured companion CLI implementing `list --json`,
+    `switch <email>`, and `remove <email>`.
+    """
+    raw = os.environ.get("SMARTBAR_AGY_SWITCHER", "").strip()
+    if not raw:
+        return None
+    expanded = os.path.expanduser(raw)
+    if os.path.sep in expanded or (os.altsep and os.altsep in expanded):
+        return _reject_shell_reparse(expanded) if os.path.exists(expanded) else None
+    found = shutil.which(expanded)
+    return _reject_shell_reparse(found) if found else None
+
+
+def parse_switcher_list(text: str) -> list[dict]:
+    """Parse `<switcher> list --json` into normalized account dicts."""
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise _ProbeError(f"invalid JSON from agy switcher: {exc}") from exc
+    if isinstance(data, dict):
+        raw_rows = data.get("accounts")
+    elif isinstance(data, list):
+        raw_rows = data
+    else:
+        raw_rows = None
+    if not isinstance(raw_rows, list):
+        raise _ProbeError("unexpected JSON shape from agy switcher")
+    seen: set[str] = set()
+    out: list[dict] = []
+    for item in raw_rows:
+        if not isinstance(item, dict):
+            continue
+        email = str(item.get("email") or "").strip()
+        if not email or email in seen:
+            continue
+        seen.add(email)
+        status = str(item.get("status") or "ok").strip() or "ok"
+        out.append({
+            "email": email,
+            "active": bool(item.get("active", False)),
+            "plan": str(item.get("plan") or "").strip(),
+            "switchable": bool(item.get("switchable", True)),
+            "status": status,
+            "updated_at": str(item.get("updatedAt")
+                              or item.get("updated_at") or "").strip(),
+        })
+    return out
+
+
+def switcher_accounts(binary: str | None = None) -> list[dict] | None:
+    """Run `<switcher> list --json`, or return None when no switcher is set."""
+    exe = binary or switcher_binary()
+    if not exe:
+        return None
+    proc = _run(exe, ["list", "--json"], SWITCHER_TIMEOUT)
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        detail = (proc.stderr or proc.stdout or "").strip()[:160]
+        raise _ProbeError(f"agy switcher list failed (rc={proc.returncode}): {detail}")
+    return parse_switcher_list(proc.stdout)
+
+
+def switch_account(email: str) -> tuple[bool, str]:
+    """Activate another Gemini/agy account through SMARTBAR_AGY_SWITCHER."""
+    target = (email or "").strip()
+    if not target:
+        return False, "agy switch wants an email"
+    exe = switcher_binary()
+    if not exe:
+        return False, "no agy switcher configured (set SMARTBAR_AGY_SWITCHER)"
+    try:
+        proc = _run(exe, ["switch", target], SWITCH_TIMEOUT)
+    except _ProbeError as exc:
+        return False, str(exc)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[:160]
+        return False, detail or f"switcher exited rc={proc.returncode}"
+    # Clear lastPolledAt so the next poll immediately fetches live usage for
+    # the newly active account instead of serving the previous account's TTL.
+    reg = _load_registry()
+    if reg:
+        reg.pop("lastPolledAt", None)
+        if target in (reg.get("accounts") or {}):
+            reg["active"] = target
+        try:
+            _save_registry(reg)
+        except OSError:
+            pass
+    return True, ""
 
 
 def _iso(epoch: float) -> str:
@@ -258,20 +354,35 @@ def _save_registry(reg: dict) -> None:
 
 
 def remove_account(email: str) -> None:
-    """Forget a remembered AGY account — registry entry only.
+    """Forget a remembered or switcher-saved AGY account.
 
     Refuses the live signed-in login because the next sync would immediately
-    re-register it (same rule as core/codex.py).
+    re-register it (same rule as core/codex.py). When SMARTBAR_AGY_SWITCHER
+    is configured, also asks the switcher to remove the saved entry.
     """
     reg = _load_registry()
     accounts_map = reg.get("accounts") or {}
-    if email not in accounts_map:
-        raise ValueError(f"no remembered AGY account {email!r}")
     if (reg.get("active") or "") == email:
         raise ValueError("this is the live agy login — run `agy logout` "
                          "first, then remove the card it leaves")
-    del accounts_map[email]
-    _save_registry(reg)
+    removed = False
+    sw = switcher_binary()
+    if sw:
+        try:
+            proc = _run(sw, ["remove", email], SWITCHER_TIMEOUT)
+        except _ProbeError as exc:
+            raise ValueError(f"switcher remove failed: {exc}") from exc
+        if proc.returncode == 0:
+            removed = True
+        elif email not in accounts_map:
+            detail = (proc.stderr or proc.stdout or "").strip()[:160]
+            raise ValueError(detail or f"no remembered AGY account {email!r}")
+    if email in accounts_map:
+        del accounts_map[email]
+        _save_registry(reg)
+        removed = True
+    if not removed:
+        raise ValueError(f"no remembered AGY account {email!r}")
 
 
 def _poll_due(reg: dict, now, fresh: bool) -> bool:
@@ -398,14 +509,68 @@ def accounts(now=None, *, fresh: bool = False) -> list:
     """[model.Account] for the AGY tab: live login first, then remembered
     (signed-out, read-only) accounts by last-seen. [] when disabled or when
     this machine has never seen an agy login."""
+    global _last_error
     if not enabled():
-        global _last_error
         _last_error = ""
         return []
     now = now or datetime.now(timezone.utc)
-    reg, _ = _sync_with_status(now, fresh=fresh)
+    reg, probe_err = _sync_with_status(now, fresh=fresh)
     entries = reg.get("accounts") or {}
     active_email = reg.get("active") or ""
+
+    sw_items = None
+    sw = switcher_binary()
+    if sw:
+        try:
+            sw_items = switcher_accounts(sw)
+        except _ProbeError as exc:
+            if not probe_err:
+                _last_error = str(exc)
+
+    if sw_items:
+        sw_by_email = {item["email"]: item for item in sw_items}
+        sw_active = next((item["email"] for item in sw_items if item["active"]), "")
+        if sw_active:
+            active_email = sw_active
+        ordered = []
+        seen: set[str] = set()
+        if active_email and (active_email in sw_by_email or active_email in entries):
+            ordered.append((active_email, True))
+            seen.add(active_email)
+        for item in sw_items:
+            if item["email"] not in seen:
+                ordered.append((item["email"], False))
+                seen.add(item["email"])
+        for email in sorted((e for e in entries if e not in seen),
+                            key=lambda e: entries[e].get("lastSeen") or "",
+                            reverse=True):
+            ordered.append((email, False))
+            seen.add(email)
+        out = []
+        for number, (email, is_active) in enumerate(ordered, 1):
+            entry = entries.get(email) or {}
+            sw_item = sw_by_email.get(email)
+            if sw_item is not None:
+                status = sw_item["status"]
+                ok = status == "ok"
+                plan = sw_item["plan"] or entry.get("plan") or ""
+                switchable = (not is_active) and sw_item["switchable"]
+                fetched_at = entry.get("measuredAt") or sw_item["updated_at"] or ""
+            else:
+                status = "ok" if is_active else "signed_out"
+                ok = is_active
+                plan = entry.get("plan") or ""
+                switchable = False
+                fetched_at = entry.get("measuredAt") or ""
+            account = model.Account(
+                number=number, email=email, active=is_active, ok=ok,
+                status=status, metrics=_rows(entry, is_active, now),
+                fetched_at=fetched_at, switchable=switchable)
+            account.plan = plan
+            account.provider = "agy"
+            out.append(account)
+        return out
+
     ordered = [(active_email, True)] if active_email in entries else []
     ordered += [(email, False) for email in
                 sorted((e for e in entries if e != active_email),
@@ -438,6 +603,7 @@ def payload(now=None, *, fresh: bool = True) -> dict:
             "email": account.email,
             "plan": account.plan,
             "active": account.active,
+            "switchable": bool(account.switchable),
             "status": account.status,
             "stateText": model.state_text(account),
             "updatedAt": account.fetched_at,

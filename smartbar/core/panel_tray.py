@@ -121,6 +121,8 @@ class PanelTray:
             pass   # hover container — a click on a process row does nothing
         elif name.startswith("card:"):
             pass   # hover container — a click on the card body does nothing
+        elif name.startswith("switch:agy:"):
+            self._on_switch_agy(name.split(":", 2)[2])
         elif name.startswith("switch:"):
             self._on_switch(int(name.split(":", 1)[1]))
         if self.popover is not None:
@@ -191,6 +193,20 @@ class PanelTray:
         TrayController.on_switch reaches the host only through
         call_on_ui_thread."""
         self.controller.on_switch(number, self._flip_active_optimistically)
+
+    def _on_switch_agy(self, email):
+        """From a Gemini card's "Make Active" button when a switcher is set."""
+        self.controller.on_switch_agy(email, self._flip_agy_active_optimistically)
+
+    def _flip_agy_active_optimistically(self, email):
+        c = self.controller
+        if c.snapshot is None:
+            return
+        for acct in c.snapshot.agy:
+            acct.active = acct.email == email
+        c.refreshing = False
+        if self.popover is not None and self.popover.get_visible():
+            self.popover.refresh_layout()
 
     def _flip_active_optimistically(self, number):
         """The ACTIVE chip, icon, title and menu move now; the refetch

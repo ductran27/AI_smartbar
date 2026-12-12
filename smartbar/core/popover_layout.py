@@ -325,9 +325,15 @@ def _card(shapes, hits, s, account, top, now, hover, confirm=""):
                               size=t.SIZE_CHIP, bold=True, anchor="center",
                               color=s.accent_text))
         control_l = chip_x
+    elif provider == "agy" and getattr(account, "switchable", False):
+        switch_tip = f"Switch agy to {account.email}"
+        control_l = _button(shapes, hits, s, f"switch:agy:{account.email}",
+                            inner_r, head_cy, "Make Active", hover=hover,
+                            enabled=True, tooltip=switch_tip)
     elif provider != "claude":
-        # No switcher exists for a ChatGPT login: a remembered account is a
-        # read-only card, so the header keeps the full width instead.
+        # No switcher exists for a ChatGPT login (or agy without a switcher):
+        # a remembered account is a read-only card, so the header keeps the
+        # full width instead.
         control_l = inner_r
     else:
         # A dead stored credential must not be switchable: activating it
@@ -370,7 +376,8 @@ def _card(shapes, hits, s, account, top, now, hover, confirm=""):
     removable = not account.active
     label_r = control_l - 10 - (t.REMOVE_HIT + 8 if removable else 0)
     on_card = hover in (f"card:{pid}", f"remove:{pid}",
-                        f"switch:{account.number}")
+                        f"switch:{account.number}",
+                        f"switch:agy:{account.email}")
     if removable and on_card:
         cx = control_l - 10 - t.REMOVE_HIT / 2
         shapes.append(t.Glyph("close", cx, head_cy, t.REMOVE_ICON,

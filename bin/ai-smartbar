@@ -293,6 +293,9 @@ def main() -> int:
                         help="print the Antigravity CLI (agy) accounts as JSON "
                              "(the macOS app's data source; output is "
                              "always JSON, --json is accepted for symmetry)")
+    parser.add_argument("--switch-agy", metavar="EMAIL",
+                        help="switch the active Antigravity CLI (agy) account "
+                             "via SMARTBAR_AGY_SWITCHER and print a JSON result")
     parser.add_argument("--remove-account", metavar="PROVIDER:ID",
                         help="remove an account and print a JSON result: "
                              "claude:<slot> deletes the claude-swap slot "
@@ -393,6 +396,11 @@ def main() -> int:
         from smartbar.core import agy
         print(json.dumps(agy.payload()))
         return 0
+    if args.switch_agy is not None:
+        from smartbar.core import agy
+        ok, error = agy.switch_account(args.switch_agy)
+        print(json.dumps({"ok": ok, "error": error}))
+        return 0 if ok else 1
     if args.remove_account is not None:
         from smartbar.core import account_removal
         ok, error = account_removal.remove(args.remove_account)

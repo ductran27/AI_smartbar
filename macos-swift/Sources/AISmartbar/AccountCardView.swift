@@ -275,17 +275,19 @@ struct AccountCardView: View, Equatable {
                     .padding(.vertical, 4)
                     .background(Capsule()
                         .fill(Status.green.color(in: colorScheme)))
-            } else if account.provider != "claude" {
-                // Read-only card: no switcher exists for Codex or agy logins.
+            } else if account.provider == "openai" || (account.provider == "agy" && !account.switchable) {
+                // Read-only card: no switcher configured for this login.
                 EmptyView()
             } else {
                 Button("Make Active") { onSwitch() }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(account.switchBlocked || switching)
-                .help(account.switchBlocked
-                      ? "Stored credential is dead — switching would log Claude Code out. \(account.stateText)."
-                      : "Switch Claude Code to \(account.email)")
+                .disabled((account.provider == "claude" && account.switchBlocked) || switching)
+                .help(account.provider == "agy"
+                      ? "Switch agy to \(account.email)"
+                      : account.switchBlocked
+                        ? "Stored credential is dead — switching would log Claude Code out. \(account.stateText)."
+                        : "Switch Claude Code to \(account.email)")
                 .accessibilityLabel("Make \(account.email) active")
             }
         }

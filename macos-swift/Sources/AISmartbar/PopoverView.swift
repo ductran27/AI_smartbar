@@ -138,6 +138,7 @@ struct PopoverView: View {
         .onDisappear {
             store.clearActionErrors()
             if openai.removeError != nil { openai.removeError = nil }
+            if agy.switchError != nil { agy.switchError = nil }
             if agy.removeError != nil { agy.removeError = nil }
             if system.actionError != nil { system.actionError = nil }
         }
@@ -146,7 +147,7 @@ struct PopoverView: View {
     private var actionError: String? {
         switch selectedProvider {
         case "openai": return openai.removeError
-        case "agy": return agy.removeError
+        case "agy": return agy.switchError ?? agy.removeError
         case "system": return system.actionError
         default: return store.switchError ?? store.removeError
         }
@@ -159,8 +160,14 @@ struct PopoverView: View {
             account: account,
             claudePlan: plans.plans[account.identity] ?? "",
             claudeDevices: presence.counts[account.identity] ?? 0,
-            switching: store.switchInFlight,
-            onSwitch: { [store] in store.switchTo(account.number) },
+            switching: account.provider == "agy" ? agy.switchInFlight : store.switchInFlight,
+            onSwitch: { [store, agy] in
+                if account.provider == "agy" {
+                    agy.switchTo(account.email)
+                } else {
+                    store.switchTo(account.number)
+                }
+            },
             onRemove: { [store, openai, agy] in
                 if account.provider == "openai" {
                     openai.remove(account.email)

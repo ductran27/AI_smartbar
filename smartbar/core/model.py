@@ -130,8 +130,10 @@ class Account:
     # and renders no badge.
     plan: str = ""
     # "claude" (cswap slots), "openai" (core/codex.py), or "agy" (core/agy.py).
-    # Cards branch on it — non-Claude accounts have no switch button.
     provider: str = "claude"
+    # True when an external switcher can activate this inactive account
+    # (e.g. SMARTBAR_AGY_SWITCHER for Gemini cards). Claude uses cswap directly.
+    switchable: bool = False
     # cswap's usageFetchedAt for THIS account: when its usage was actually
     # measured at the API. Per-account on purpose — cswap refreshes each
     # slot on its own plan, so an alternate parked on a long plan can be

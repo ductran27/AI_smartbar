@@ -450,6 +450,26 @@ class TrayController:
             self._start_fetch()
         threading.Thread(target=run, daemon=True).start()
 
+    def on_switch_agy(self, email: str, flip_active) -> None:
+        """Optimistic ACTIVE flip for a switchable Gemini/agy card, followed by
+        `agy.switch_account(email)` on a worker thread and a fresh fetch."""
+        self.action_error = ""
+        with self._generation_lock:
+            self.generation += 1
+        self.host.call_on_ui_thread(flip_active, email)
+
+        def run():
+            try:
+                ok, err = agy.switch_account(email)
+            except Exception as exc:
+                log.exception("agy switch failed")
+                ok, err = False, str(exc)
+            if not ok:
+                self.host.call_on_ui_thread(
+                    self._set_action_error, f"Switch failed: {err}")
+            self._start_fetch()
+        threading.Thread(target=run, daemon=True).start()
+
     def on_remove(self, token: str) -> None:
         """Confirmed removal ("<provider>:<id>"): drop the card now, remove
         in the background through the ONE core function per provider, then

@@ -237,6 +237,7 @@ EOF
 | `SMARTBAR_CLAUDE` | – | Path override for claude CLI |
 | `SMARTBAR_CODEX_HOME` | ~/.codex | Where Codex CLI keeps its files |
 | `SMARTBAR_AGY_BIN` | – | Path override for `agy` CLI binary |
+| `SMARTBAR_AGY_SWITCHER` | – | Path or command for a companion Gemini/`agy` account switcher CLI (enables **Make Active** on Gemini cards) |
 | `SMARTBAR_WARMUP_AGY_GEMINI_MODEL` | – | Model override for Gemini-group warmup pings |
 | `SMARTBAR_WARMUP_AGY_3P_MODEL` | – | Model override for Claude-group warmup pings via `agy` |
 
@@ -351,6 +352,14 @@ Bumps the version, commits, pushes to `main`, then creates and pushes the `vX.Y.
 **If an inactive slot dies:** You need to sign in to Claude Code as that account once (`/login`); the bar re-captures it automatically. Until then, its card shows "Re-login required" and the switch button is disabled.
 
 **Multi-machine:** Sign in on each machine once (auto-registration handles it). Do NOT copy claude-swap backups between machines — two machines refreshing the same grant rotate each other's tokens dead.
+
+### Companion Gemini (`agy`) switcher (`SMARTBAR_AGY_SWITCHER`)
+
+AI smartbar stays credential-free: by default, the Gemini tab reads `agy login --status` and `agy usage --json` in read-only mode. To enable one-click **Make Active** switching (and plan badges / best-switch alerts) on Gemini cards, point `SMARTBAR_AGY_SWITCHER` in `~/.config/ai-smartbar/config.env` at your own companion switcher CLI implementing three subcommands:
+
+- `<switcher> list --json` → prints `{"accounts": [{"email": "you@gmail.com", "active": true, "plan": "Pro", "switchable": true}, ...]}` (AI smartbar merges in live/cached `agy usage --json` metrics automatically)
+- `<switcher> switch <email>` → activates that saved account (exit `0` on success; stderr message on failure)
+- `<switcher> remove <email>` → deletes a saved inactive account (exit `0` on success)
 
 ### Auto window-starter
 

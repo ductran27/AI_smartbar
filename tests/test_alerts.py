@@ -218,6 +218,29 @@ class TestGeminiAlerts(unittest.TestCase):
         self.assertEqual(len(alerts), 1)
         self.assertEqual(alerts[0].title, "Gemini: Gemini 5h — 75% used")
 
+    def test_suggests_best_switchable_gemini_account(self):
+        active = model.Account(
+            number=1, email="a@x.com", active=True, ok=True, provider="agy",
+            metrics=[model.Metric(key="gemini:5h", label="Gemini 5h",
+                                  short="Gemini 5h", pct=92, resets_at="r1",
+                                  countdown="1h 0m")],
+        )
+        alt_busy = model.Account(
+            number=2, email="busy@x.com", active=False, ok=True, provider="agy",
+            switchable=True,
+            metrics=[model.Metric(key="gemini:5h", label="Gemini 5h",
+                                  short="Gemini 5h", pct=60, resets_at="r2")],
+        )
+        alt_best = model.Account(
+            number=3, email="free@x.com", active=False, ok=True, provider="agy",
+            switchable=True,
+            metrics=[model.Metric(key="gemini:5h", label="Gemini 5h",
+                                  short="Gemini 5h", pct=15, resets_at="r3")],
+        )
+        alerts = self.mgr.check(model.Snapshot(agy=[active, alt_busy, alt_best]))
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("Best switch: free@x.com (15% used)", alerts[0].body)
+
 
 if __name__ == "__main__":
     unittest.main()
