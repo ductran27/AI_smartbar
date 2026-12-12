@@ -7,6 +7,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from smartbar import sysmon_runner
 from smartbar.core import sysmon
@@ -188,10 +189,65 @@ class TestSwiftPayloadContract(RunnerBase):
         self.assertIsInstance(view["mem"]["pct"], (int, float))
         self.assertIsInstance(view["mem"]["caption"], str)
         # SysGroup + ProcRow
+        self.assertIsInstance(view["leftovers"]["autoKill"], bool)
+        self.assertIsInstance(view["leftovers"]["junkTokens"], list)
         for group in ("leftovers", "busy"):
             for row in view[group]["rows"]:
                 for key in ("token", "kind", "name", "sub", "meta"):
                     self.assertIsInstance(row[key], str)
+
+
+class TestAutokillPrefsAndCleanJunk(RunnerBase):
+    def test_ui_autokill_override_persists_and_beats_env(self):
+        self.assertIsNone(sysmon_runner.load_autokill_override())
+        self.assertFalse(sysmon_runner.effective_autokill())
+
+        os.environ["SMARTBAR_SYSMON_AUTOKILL"] = "on"
+        self.assertTrue(sysmon_runner.effective_autokill())
+
+        # UI toggle off beats env on
+        sysmon_runner.save_autokill_override(False)
+        self.assertFalse(sysmon_runner.effective_autokill())
+        view = sysmon_runner.background_tick()
+        self.assertFalse(view["leftovers"]["autoKill"])
+        self.assertIn("Auto-kill off", view["leftovers"]["foot"])
+
+        # UI toggle on beats env off
+        os.environ.pop("SMARTBAR_SYSMON_AUTOKILL", None)
+        sysmon_runner.save_autokill_override(True)
+        self.assertTrue(sysmon_runner.effective_autokill())
+        view = sysmon_runner.background_tick()
+        self.assertTrue(view["leftovers"]["autoKill"])
+        self.assertIn("Auto-kill on", view["leftovers"]["foot"])
+
+    def test_kill_all_junk_signals_only_safe_junk_tokens(self):
+        fake_procs = [
+            sysmon.Proc(pid=101, ppid=1, uid=os.getuid(), rss_kb=1024,
+                        elapsed=600, cpu=5.0,
+                        args="/usr/local/bin/esbuild --service", start=500),
+            sysmon.Proc(pid=202, ppid=1, uid=os.getuid(), rss_kb=1024,
+                        elapsed=600, cpu=0.0,
+                        args="/usr/local/bin/node /app/vite.js", start=500),
+        ]
+        killed_tokens = []
+
+        def fake_kill(token):
+            killed_tokens.append(token)
+            return True, ""
+
+        with mock.patch.object(
+            sysmon_runner.sysmon_probe, "sample",
+            return_value=(fake_procs, [10.0],
+                          {"totalBytes": 16 * 2**30, "usedBytes": 4 * 2**30,
+                           "pct": 25.0},
+                          (1.0, 1.0, 1.0)),
+        ), mock.patch.object(sysmon_runner, "kill", side_effect=fake_kill):
+            ok, count, err = sysmon_runner.kill_all_junk()
+
+        self.assertTrue(ok)
+        self.assertEqual(count, 1)
+        self.assertEqual(err, "")
+        self.assertEqual(killed_tokens, ["tree:101:500"])
 
 
 class TestStream(RunnerBase):

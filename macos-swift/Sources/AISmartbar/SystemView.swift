@@ -18,6 +18,7 @@ struct SystemView: View {
     @EnvironmentObject private var system: SystemStatus
     @Environment(\.colorScheme) private var colorScheme
     @State private var confirmToken: String?
+    @State private var confirmCleanJunk = false
     @State private var hovered: String?
 
     private var palette: Palette { Palette.of(colorScheme) }
@@ -32,7 +33,10 @@ struct SystemView: View {
         .onDisappear { system.stopStream() }
         // A fresh open never starts mid-question (AccountCardView's rule):
         // an armed "Kill x?" otherwise survived closing the popover.
-        .onDisappear { confirmToken = nil }
+        .onDisappear {
+            confirmToken = nil
+            confirmCleanJunk = false
+        }
     }
 
     private func ramp(_ pct: Double) -> Color {
@@ -119,9 +123,28 @@ struct SystemView: View {
     // MARK: - process cards
 
     private var leftoversCard: some View {
-        card {
-            procHeader(title: "Leftovers", caption: "orphans of dead sessions",
-                       chip: payload.leftovers.chip)
+        let junkTokens = payload.leftovers.junkTokens ?? []
+        return card {
+            if confirmCleanJunk && !junkTokens.isEmpty {
+                HStack(spacing: 7) {
+                    Text("Clean \(junkTokens.count) junk?")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(palette.text).lineLimit(1)
+                    Spacer(minLength: 6)
+                    Button("Clean") {
+                        confirmCleanJunk = false
+                        system.killAllJunk()
+                    }
+                    .buttonStyle(.borderedProminent).tint(palette.danger)
+                    .controlSize(.small)
+                    .help("Kill all orphaned junk processes")
+                    Button("Cancel") { confirmCleanJunk = false }
+                        .buttonStyle(.bordered).controlSize(.small)
+                }
+                .padding(.bottom, 4)
+            } else {
+                leftoversHeader(junkCount: junkTokens.count)
+            }
             if payload.leftovers.rows.isEmpty {
                 Text("Nothing left behind — every orphan is gone.")
                     .font(.system(size: 12.5)).foregroundStyle(palette.textSecondary)
@@ -137,11 +160,55 @@ struct SystemView: View {
             let more = payload.leftovers.more ?? 0
             let foot = (payload.leftovers.foot ?? "")
                 + (more > 0 ? " · +\(more) more" : "")
-            if !foot.isEmpty {
-                Text(foot).font(.system(size: 12.5))
-                    .foregroundStyle(palette.textTertiary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.top, 4)
+            if !foot.isEmpty || payload.leftovers.autoKill != nil {
+                HStack(spacing: 8) {
+                    if !foot.isEmpty {
+                        Text(foot).font(.system(size: 12.5))
+                            .foregroundStyle(palette.textTertiary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 6)
+                    if let isAutoKill = payload.leftovers.autoKill {
+                        Toggle(isOn: Binding(
+                            get: { isAutoKill },
+                            set: { system.setAutoKill($0) }
+                        )) {
+                            EmptyView()
+                        }
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .help("Automatically kill orphaned junk after 5 minutes")
+                    }
+                }
+                .padding(.top, 4)
+            }
+        }
+    }
+
+    private func leftoversHeader(junkCount: Int) -> some View {
+        HStack(spacing: 6) {
+            Text("Leftovers").font(.system(size: 15.5, weight: .semibold))
+                .foregroundStyle(palette.text)
+            Text("orphans of dead sessions").font(.system(size: 12.5))
+                .foregroundStyle(palette.textTertiary).lineLimit(1)
+            Spacer(minLength: 4)
+            if let chip = payload.leftovers.chip, !chip.isEmpty {
+                let burning = chip.contains("burning")
+                Text(chip).font(.system(size: 11.5))
+                    .foregroundStyle(burning ? palette.danger
+                                     : palette.textSecondary)
+                    .padding(.horizontal, 8).padding(.vertical, 1.5)
+                    .background(Capsule().fill(palette.buttonDisabled))
+            }
+            if junkCount > 0 {
+                Button("Clean") {
+                    confirmToken = nil
+                    confirmCleanJunk = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help("Kill \(junkCount) orphaned junk \(junkCount == 1 ? "process" : "processes") (dev servers are kept)")
             }
         }
     }

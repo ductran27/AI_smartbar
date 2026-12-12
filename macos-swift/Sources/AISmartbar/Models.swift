@@ -518,6 +518,8 @@ struct SysGroup: Decodable, Equatable {
     var rows: [ProcRow]
     var burning: Int?      // leftovers: burning count over the FULL set
     var more: Int?         // leftovers: rows beyond the displayed cap
+    var autoKill: Bool?    // leftovers: effective auto-kill state
+    var junkTokens: [String]? // leftovers: safe orphaned junk kill tokens
 }
 
 struct ProcRow: Decodable, Equatable, Identifiable {

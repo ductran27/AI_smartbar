@@ -370,7 +370,7 @@ def _session_pids(procs, table, kids=None) -> set:
 
 
 def build_view(procs, cores, mem, load, prev_cpu, now, my_uid, own_pids,
-               history, mem_history=None) -> dict:
+               history, mem_history=None, autokill: bool | None = None) -> dict:
     """Turn one sample into the FINAL display payload the renderers draw and
     Swift decodes verbatim. Every string is formed here; no consumer maps.
 
@@ -467,10 +467,12 @@ def build_view(procs, cores, mem, load, prev_cpu, now, my_uid, own_pids,
                  "autokillSafe": r["autokillSafe"]}
                 for r in left_rows if r["kind"] == "junk"]
     watched = sum(1 for k in kinds.values() if k == "watch")
-    foot = (f"Auto-kill {'on' if autokill_enabled() else 'off'} · "
+    is_autokill = autokill_enabled() if autokill is None else bool(autokill)
+    foot = (f"Auto-kill {'on' if is_autokill else 'off'} · "
             f"junk rules: {len(JUNK_RULES)}")
     if watched:
         foot += f" · {watched} watched"
+    junk_tokens = [r["token"] for r in junk_all if r["autokillSafe"]]
 
     # --- busy: top folded processes (excludes leftover trees) --------------
     # Only kinds that belong on the card fold in: "hot" (>= the threshold in
@@ -577,6 +579,8 @@ def build_view(procs, cores, mem, load, prev_cpu, now, my_uid, own_pids,
                                        "cores": r["cores"], "burning": True}
                                       for r in burning_rows],
                       "junk": junk_all,
+                      "junkTokens": junk_tokens,
+                      "autoKill": is_autokill,
                       "foot": foot},
         "busy": {"caption": f"≥ {int(hot)}% CPU over two samples",
                  "rows": busy_rows},
@@ -621,13 +625,15 @@ def history_block(series) -> dict:
     return {"pct": points, "peakText": f"peak {peak}%", "lastPct": last}
 
 
-def autokill_targets(rows, first_seen, now_monotonic: float) -> list:
+def autokill_targets(rows, first_seen, now_monotonic: float,
+                     enabled: bool | None = None) -> list:
     """Kill tokens auto-kill should act on this tick: only `junk` rows, only
     when they have persisted at least AUTOKILL_MIN_AGE seconds (measured from
     when this process first saw them, so a fresh start does not insta-kill),
-    and only when SMARTBAR_SYSMON_AUTOKILL=on. Idle dev servers are never
-    automatic."""
-    if not autokill_enabled():
+    and only when SMARTBAR_SYSMON_AUTOKILL=on (or enabled override is True).
+    Idle dev servers are never automatic."""
+    is_enabled = autokill_enabled() if enabled is None else bool(enabled)
+    if not is_enabled:
         return []
     out = []
     for row in rows:
@@ -639,7 +645,7 @@ def autokill_targets(rows, first_seen, now_monotonic: float) -> list:
     return out
 
 
-def alerts(rows, autokilled) -> list:
+def alerts(rows, autokilled, autokill: bool | None = None) -> list:
     """Notifications for this tick. One per auto-killed process (what and how
     much it was costing), or — when auto-kill is off and leftovers are
     burning — a single "come clean these up" nudge. Silent when
@@ -658,7 +664,8 @@ def alerts(rows, autokilled) -> list:
                      f"{format_age(killed['age'])} — an orphaned process a "
                      f"dead session left behind."),
         })
-    if not autokill_enabled():
+    is_autokill = autokill_enabled() if autokill is None else bool(autokill)
+    if not is_autokill:
         burning = [r for r in rows if r.get("burning")]
         if burning:
             cores = sum(r["cores"] for r in burning)

@@ -87,7 +87,7 @@ class _AgyEnv(unittest.TestCase):
             {"SMARTBAR_CACHE_DIR": str(self.cache),
              "SMARTBAR_AGY": "on",
              "SMARTBAR_AGY_BIN": "",
-             "SMARTBAR_AGY_SWITCHER": ""})
+             "SMARTBAR_AGY_SWITCHER": "off"})
         self.env.start()
         self.addCleanup(self.env.stop)
 

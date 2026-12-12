@@ -542,6 +542,43 @@ class TestAutokillAndAlerts(unittest.TestCase):
         self.assertIn("Killed", alerts[0]["title"])
         self.assertIn("Google Chrome", alerts[0]["title"])
 
+    def test_autokill_override_beats_env_in_targets_and_alerts(self):
+        os.environ["SMARTBAR_SYSMON_AUTOKILL"] = "on"
+        self.assertEqual(
+            sysmon.autokill_targets(self.rows(), first_seen={"100:1000": 0.0},
+                                    now_monotonic=400.0, enabled=False),
+            [])
+        burning_alerts = sysmon.alerts(self.rows(), autokilled=[],
+                                       autokill=False)
+        self.assertEqual(len(burning_alerts), 1)
+
+        os.environ.pop("SMARTBAR_SYSMON_AUTOKILL", None)
+        self.assertEqual(
+            sysmon.autokill_targets(self.rows(), first_seen={"100:1000": 0.0},
+                                    now_monotonic=400.0, enabled=True),
+            ["100:1000"])
+        self.assertEqual(
+            sysmon.alerts(self.rows(), autokilled=[], autokill=True), [])
+
+    def test_build_view_emits_autokill_and_safe_junk_tokens(self):
+        procs = [
+            sysmon.Proc(pid=100, ppid=1, uid=501, rss_kb=4096, elapsed=900,
+                        cpu=12.0, args="/usr/local/bin/esbuild --service",
+                        start=1000),
+            sysmon.Proc(pid=200, ppid=1, uid=501, rss_kb=4096, elapsed=900,
+                        cpu=0.0, args="/usr/local/bin/node /app/vite.js",
+                        start=1000),
+        ]
+        view = sysmon.build_view(
+            procs, [10.0], {"totalBytes": 16 * 2**30, "usedBytes": 8 * 2**30,
+                            "pct": 50.0},
+            (1.0, 1.0, 1.0), {}, datetime(2026, 12, 12, 12, 0), 501, set(),
+            [None] * 60, [None] * 60, autokill=True)
+        left = view["leftovers"]
+        self.assertTrue(left["autoKill"])
+        self.assertIn("Auto-kill on", left["foot"])
+        self.assertEqual(left["junkTokens"], ["tree:100:1000"])
+
 
 if __name__ == "__main__":
     unittest.main()

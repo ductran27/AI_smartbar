@@ -34,6 +34,7 @@ final class SystemStatus: ObservableObject {
     private var lastStarted: Date?
     private var firedAlerts = Set<String>()   // alert keys already notified
     private var pendingKills = Set<String>()  // rows dropped, awaiting truth
+    private var pendingAutoKill: Bool?        // avoids switch flicker mid-save
 
     init() {
         if trackingEnabled {
@@ -179,9 +180,15 @@ final class SystemStatus: ObservableObject {
                         decoded.leftovers.rows.removeAll {
                             self.pendingKills.contains($0.token)
                         }
+                        decoded.leftovers.junkTokens?.removeAll {
+                            self.pendingKills.contains($0)
+                        }
                         decoded.busy.rows.removeAll {
                             self.pendingKills.contains($0.token)
                         }
+                    }
+                    if let pendingAutoKill = self.pendingAutoKill {
+                        decoded.leftovers.autoKill = pendingAutoKill
                     }
                     if decoded != self.payload { self.payload = decoded }
                 }
@@ -241,6 +248,53 @@ final class SystemStatus: ObservableObject {
                     // the token stays pending (the poll keeps seeing the row)
                     // and the row stays hidden as if it had died.
                     self?.pendingKills.remove(token)
+                }
+                self?.refresh()
+            }
+        }
+    }
+
+    /// Kill every safe orphaned junk tree currently reported.
+    func killAllJunk() {
+        let tokens = payload?.leftovers.junkTokens ?? []
+        guard !tokens.isEmpty else { return }
+        actionError = nil
+        pendingKills.formUnion(tokens)
+        if var current = payload {
+            let dropped = Set(tokens)
+            current.leftovers.rows.removeAll { dropped.contains($0.token) }
+            current.leftovers.junkTokens = []
+            payload = current
+        }
+        Task.detached(priority: .userInitiated) {
+            let raw = Launcher.json(["--kill-junk"])
+            await MainActor.run { [weak self] in
+                if (raw?["ok"] as? Bool) != true {
+                    let detail = raw?["error"] as? String ?? "clean failed"
+                    self?.actionError = "Clean failed: \(detail)"
+                    self?.pendingKills.subtract(tokens)
+                }
+                self?.refresh()
+            }
+        }
+    }
+
+    /// Persist the System tab auto-kill toggle through the Python runner.
+    func setAutoKill(_ enabled: Bool) {
+        actionError = nil
+        pendingAutoKill = enabled
+        if var current = payload {
+            current.leftovers.autoKill = enabled
+            payload = current
+        }
+        let arg = enabled ? "on" : "off"
+        Task.detached(priority: .userInitiated) {
+            let raw = Launcher.json(["--sysmon-autokill", arg])
+            await MainActor.run { [weak self] in
+                self?.pendingAutoKill = nil
+                if (raw?["ok"] as? Bool) != true {
+                    let detail = raw?["error"] as? String ?? "could not save setting"
+                    self?.actionError = "Auto-kill toggle failed: \(detail)"
                 }
                 self?.refresh()
             }

@@ -44,6 +44,38 @@ def _lock_file() -> str:
     return os.path.join(paths.cache_dir(), "sysmon.lock")
 
 
+def _prefs_file() -> str:
+    """User UI preference override (auto-kill on/off) — kept separate from
+    sysmon-state.json so background ticks never clobber a UI toggle."""
+    return os.path.join(paths.cache_dir(), "sysmon-prefs.json")
+
+
+def load_autokill_override() -> bool | None:
+    """Return True/False when set from the UI, or None to fall back to env."""
+    data = portable.read_json_dict(_prefs_file())
+    if not data:
+        return None
+    val = data.get("autokill")
+    return val if isinstance(val, bool) else None
+
+
+def save_autokill_override(enabled: bool) -> bool:
+    """Persist the UI auto-kill preference atomically."""
+    os.makedirs(paths.cache_dir(), exist_ok=True)
+    data = portable.read_json_dict(_prefs_file()) or {}
+    data["autokill"] = bool(enabled)
+    portable.write_json_atomic(_prefs_file(), data)
+    return bool(enabled)
+
+
+def effective_autokill() -> bool:
+    """UI preference beats SMARTBAR_SYSMON_AUTOKILL env var."""
+    override = load_autokill_override()
+    if override is not None:
+        return override
+    return sysmon.autokill_enabled()
+
+
 def load_state() -> dict:
     return portable.read_json_dict(_state_file()) or {}
 
@@ -117,9 +149,11 @@ def _build(side_effects: bool, sampler=None):
                                              round(mem.get("pct", 0.0)))
         series = sysmon.history_series(ring, minute)
         mem_series = sysmon.history_series(mem_ring, minute)
+        is_autokill = effective_autokill()
         view = sysmon.build_view(procs, cores, mem, load, prev_cpu,
                                  datetime.now(), _my_uid(),
-                                 _own_pids(), series, mem_series)
+                                 _own_pids(), series, mem_series,
+                                 autokill=is_autokill)
         if not side_effects:
             return view, [], []
 
@@ -138,7 +172,8 @@ def _build(side_effects: bool, sampler=None):
                 del first_seen[token]
 
         autokilled = []
-        for token in sysmon.autokill_targets(junk_rows, first_seen, now_epoch):
+        for token in sysmon.autokill_targets(junk_rows, first_seen, now_epoch,
+                                             enabled=is_autokill):
             row = next((r for r in junk_rows if r["token"] == token), None)
             ok, _ = kill(token)
             if ok and row is not None:
@@ -147,7 +182,8 @@ def _build(side_effects: bool, sampler=None):
                 first_seen.pop(token, None)
         # The uncapped burning set, not the 8 display rows, so the
         # notification's count/cores agree with the on-screen chip.
-        alerts = sysmon.alerts(view["leftovers"]["burningRows"], autokilled)
+        alerts = sysmon.alerts(view["leftovers"]["burningRows"], autokilled,
+                               autokill=is_autokill)
 
         # prevCpu only matters at or above the hot threshold (classify reads
         # it nowhere else), so keep just those — not one entry per process.
@@ -313,3 +349,22 @@ def kill(token: str) -> tuple:
         targets = {pid}
     _terminate(targets)
     return True, ""
+
+
+def kill_all_junk() -> tuple:
+    """Kill every safe orphaned junk tree currently detected (never touches
+    idle dev servers, live sessions, own pids, or other users' processes).
+    Returns `(ok, killed_count, error)`."""
+    view, _, _ = _build(side_effects=False)
+    tokens = list(view["leftovers"].get("junkTokens") or [])
+    if not tokens:
+        return True, 0, ""
+    killed = 0
+    errors = []
+    for token in tokens:
+        ok, err = kill(token)
+        if ok:
+            killed += 1
+        elif err and "already gone" not in err:
+            errors.append(err)
+    return (len(errors) == 0), killed, "; ".join(errors)
