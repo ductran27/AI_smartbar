@@ -244,6 +244,17 @@ def main() -> int:
                         help="print current state to stdout and exit")
     parser.add_argument("--warmup-once", action="store_true",
                         help="run one gate-checked warmup pass and exit")
+    parser.add_argument("--warmup-status", action="store_true",
+                        help="print warmup preferences and today's summary as JSON")
+    parser.add_argument("--warmup-paused", choices=("on", "off"), default=None,
+                        help="pause or resume scheduled auto-warmup and print status JSON")
+    parser.add_argument("--warmup-quiet", metavar="SPEC", default=None,
+                        help="persist warmup quiet hours (e.g. 23-05 or off) and print status JSON")
+    parser.add_argument("--warmup-agy", choices=("on", "gemini", "3p", "off"),
+                        default=None,
+                        help="persist Gemini/3P warmup scope and print status JSON")
+    parser.add_argument("--warmup-now", action="store_true",
+                        help="run a manual warmup pass (ignores pause/quiet) and print JSON")
     parser.add_argument("--open-panel", action="store_true",
                         help="Linux only: ask an already-running tray to "
                              "show its panel -- bind this command to a "
@@ -377,6 +388,27 @@ def main() -> int:
     if args.warmup_once:
         from smartbar.warmup_runner import run_once
         return run_once()
+    if args.warmup_status:
+        from smartbar import warmup_runner
+        print(json.dumps(warmup_runner.status_payload()))
+        return 0
+    if (args.warmup_paused is not None
+            or args.warmup_quiet is not None
+            or args.warmup_agy is not None):
+        from smartbar import warmup_runner
+        warmup_runner.save_prefs(
+            paused=(None if args.warmup_paused is None
+                    else args.warmup_paused == "on"),
+            quiet=args.warmup_quiet,
+            agy_mode=args.warmup_agy,
+        )
+        print(json.dumps({"ok": True, **warmup_runner.status_payload()}))
+        return 0
+    if args.warmup_now:
+        from smartbar import warmup_runner
+        rc = warmup_runner.run_once(manual=True)
+        print(json.dumps({"ok": rc == 0, **warmup_runner.status_payload()}))
+        return 0 if rc == 0 else 1
     if args.open_panel:
         return open_panel()
     if args.preview_popover is not None:

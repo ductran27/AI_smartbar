@@ -23,6 +23,7 @@ struct PopoverView: View {
     @EnvironmentObject private var openai: OpenAIStatus
     @EnvironmentObject private var agy: AgyStatus
     @EnvironmentObject private var system: SystemStatus
+    @EnvironmentObject private var warmup: WarmupStatus
     @EnvironmentObject private var presence: PresenceStatus
     @EnvironmentObject private var plans: PlanStatus
     @Environment(\.colorScheme) private var colorScheme
@@ -155,6 +156,7 @@ struct PopoverView: View {
         // selection.
         .onAppear {
             updates.reload()
+            warmup.refresh(ifOlderThan: 120)
             rememberAIProvider(selectedProvider)
             refreshTab(selectedProvider)
         }

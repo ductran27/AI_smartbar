@@ -18,6 +18,7 @@ struct AISmartbarApp: App {
     @StateObject private var agy = AgyStatus()
     private let plans = PlanStatus()
     private let system = SystemStatus()
+    private let warmup = WarmupStatus()
 
     // Optional menu-bar text label — off by default (see AppOptionsMenu's
     // "Menu bar" section, which writes these same keys). The mode says what
@@ -97,6 +98,7 @@ struct AISmartbarApp: App {
                 .environmentObject(openai)
                 .environmentObject(agy)
                 .environmentObject(system)
+                .environmentObject(warmup)
         } label: {
             let provider = activeMenuBarProvider
             let _ = syncBackgroundModes(for: provider)

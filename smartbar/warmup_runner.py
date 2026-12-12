@@ -26,7 +26,8 @@ from smartbar.core import agy, branding, cswap, paths, portable, warmup
 from smartbar.core.cswap import CswapError
 from smartbar.core.model import account_identity
 
-CACHE_DIR = paths.cache_dir()
+_DEFAULT_CACHE_DIR = paths.cache_dir()
+CACHE_DIR = _DEFAULT_CACHE_DIR
 STATE_FILE = os.path.join(CACHE_DIR, "warmup-state.json")
 LOCK_FILE = os.path.join(CACHE_DIR, "warmup.lock")
 LOG_FILE = os.path.join(CACHE_DIR, "warmup.log")
@@ -222,6 +223,94 @@ def save_state(state: dict) -> None:
         log.exception("could not persist state")
 
 
+def _prefs_file() -> str:
+    base = CACHE_DIR if CACHE_DIR != _DEFAULT_CACHE_DIR else paths.cache_dir()
+    return os.path.join(base, "warmup-prefs.json")
+
+
+def load_prefs() -> dict:
+    try:
+        with open(_prefs_file(), encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_prefs(*, paused=None, quiet=None, agy_mode=None) -> dict:
+    prefs = load_prefs()
+    if paused is not None:
+        prefs["paused"] = bool(paused)
+    if quiet is not None:
+        clean = str(quiet).strip()
+        prefs["quiet"] = "" if clean.lower() == "off" else clean
+    if agy_mode is not None:
+        prefs["agy"] = str(agy_mode).strip().lower()
+    os.makedirs(os.path.dirname(_prefs_file()), exist_ok=True)
+    portable.write_json_atomic(_prefs_file(), prefs)
+    return prefs
+
+
+def effective_paused(prefs: dict | None = None) -> bool:
+    data = load_prefs() if prefs is None else prefs
+    if isinstance(data.get("paused"), bool):
+        return data["paused"]
+    return False
+
+
+def effective_quiet(prefs: dict | None = None) -> str:
+    data = load_prefs() if prefs is None else prefs
+    if isinstance(data.get("quiet"), str):
+        return data["quiet"]
+    return os.environ.get("SMARTBAR_WARMUP_QUIET", "").strip()
+
+
+def effective_agy_mode(prefs: dict | None = None) -> str:
+    data = load_prefs() if prefs is None else prefs
+    raw = data.get("agy") if isinstance(data.get("agy"), str) else None
+    groups = warmup.agy_warmup_groups(raw)
+    if not groups:
+        return "off"
+    if len(groups) == 2:
+        return "on"
+    return groups[0]
+
+
+def status_payload(now=None) -> dict:
+    now = now or datetime.now(timezone.utc)
+    prefs = load_prefs()
+    state = load_state()
+    paused = effective_paused(prefs)
+    quiet = effective_quiet(prefs)
+    agy_mode = effective_agy_mode(prefs)
+    day_bucket = state.get("days", {}).get(warmup._day_key(now), {})
+    attempts_today = sum(
+        int(v) for v in day_bucket.values() if isinstance(v, (int, float))
+    ) if isinstance(day_bucket, dict) else 0
+    last_map = state.get("last", {})
+    last_ts = None
+    if isinstance(last_map, dict) and last_map:
+        nums = [float(v) for v in last_map.values() if isinstance(v, (int, float))]
+        if nums:
+            last_ts = max(nums)
+    parts = ["Paused" if paused else "Active"]
+    if not paused and quiet and warmup.in_quiet_hours(quiet, now):
+        parts[0] = f"Quiet ({quiet})"
+    if attempts_today:
+        noun = "ping" if attempts_today == 1 else "pings"
+        parts.append(f"{attempts_today} {noun} today")
+    return {
+        "paused": paused,
+        "quiet": quiet,
+        "agy": agy_mode,
+        "attemptsToday": attempts_today,
+        "lastPingAt": last_ts,
+        "summary": " · ".join(parts),
+    }
+
+
 def notify_failure(title: str, body: str) -> None:
     """Best-effort desktop notification, one native mechanism per platform.
 
@@ -403,9 +492,10 @@ def _existing_identities(state: dict) -> set[str]:
     return keys
 
 
-def _run_agy_warmup(state: dict, now) -> tuple[int, list[str]]:
+def _run_agy_warmup(state: dict, now, *, quiet: str | None = None,
+                    agy_raw: str | None = None) -> tuple[int, list[str]]:
     """Gate-checked warmup pass over the live AGY account's 5h buckets."""
-    groups = warmup.agy_warmup_groups()
+    groups = warmup.agy_warmup_groups(agy_raw)
     if not agy.enabled() or not groups:
         return 0, []
     binary = agy._binary()
@@ -427,7 +517,7 @@ def _run_agy_warmup(state: dict, now) -> tuple[int, list[str]]:
         ident = warmup.agy_identity(account.email, group)
         known_identities.append(ident)
         ok, reason = warmup.should_warm_agy(
-            account, group, now, state, fetched_at)
+            account, group, now, state, fetched_at, quiet=quiet)
         if not ok:
             log.info("skip agy %s (%s): %s", account.email, group, reason)
             continue
@@ -456,9 +546,17 @@ def _run_agy_warmup(state: dict, now) -> tuple[int, list[str]]:
     return failures, known_identities
 
 
-def run_once() -> int:
+def run_once(*, manual: bool = False) -> int:
     os.makedirs(CACHE_DIR, exist_ok=True)
     portable.setup_log(LOG_FILE)
+    prefs = load_prefs()
+    if not manual and effective_paused(prefs):
+        log.info("warmup paused in app; skipping")
+        return 0
+    quiet_override = "" if manual else (
+        prefs["quiet"] if isinstance(prefs.get("quiet"), str) else None
+    )
+    agy_override = prefs["agy"] if isinstance(prefs.get("agy"), str) else None
     # Bound to a local for the rest of the run on purpose: dropping the last
     # reference to the handle releases the lock (see core.portable.lock).
     lock = portable.lock(LOCK_FILE)
@@ -503,7 +601,8 @@ def run_once() -> int:
                 # whenever the stamped one happened to be stale, and warmed
                 # accounts whose 5h window was hours old.
                 ok, reason = warmup.should_warm(
-                    account, now, state, warmup.parse_iso(account.fetched_at))
+                    account, now, state, warmup.parse_iso(account.fetched_at),
+                    quiet=quiet_override)
                 if not ok:
                     log.info("skip #%s %s: %s",
                              account.number, account.email, reason)
@@ -544,7 +643,8 @@ def run_once() -> int:
                          account.number, account.email, detail)
 
     now = datetime.now(timezone.utc)
-    agy_failures, agy_idents = _run_agy_warmup(state, now)
+    agy_failures, agy_idents = _run_agy_warmup(
+        state, now, quiet=quiet_override, agy_raw=agy_override)
 
     if claude_idents is not None or agy_idents:
         existing = _existing_identities(state)

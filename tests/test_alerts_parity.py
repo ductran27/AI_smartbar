@@ -24,6 +24,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(smartbar.__file__)))
 SWIFT_DIR = os.path.join(REPO, "macos-swift", "Sources", "AISmartbar")
 USAGE_STORE_SOURCE = os.path.join(SWIFT_DIR, "UsageStore.swift")
 GEMINI_ALERTS_SOURCE = os.path.join(SWIFT_DIR, "GeminiAlerts.swift")
+OPENAI_ALERTS_SOURCE = os.path.join(SWIFT_DIR, "OpenAIAlerts.swift")
 
 
 def _read(path: str) -> str:
@@ -70,6 +71,23 @@ class TestGeminiAlertsParity(SwiftPresent):
     def test_gemini_alerts_matches_title_and_body_wording(self):
         text = _read(GEMINI_ALERTS_SOURCE)
         self.assertIn('"Gemini: ', text)
+        self.assertIn('"Account: ', text)
+
+
+class TestOpenAIAlertsParity(SwiftPresent):
+    def test_openai_alerts_file_exists(self):
+        self.assertTrue(
+            os.path.exists(OPENAI_ALERTS_SOURCE),
+            "expected OpenAIAlerts.swift to exist beside UsageStore.swift",
+        )
+
+    def test_openai_alerts_shares_window_identity(self):
+        text = _read(OPENAI_ALERTS_SOURCE)
+        self.assertIn("UsageStore.windowIdentity", text)
+
+    def test_openai_alerts_matches_title_and_body_wording(self):
+        text = _read(OPENAI_ALERTS_SOURCE)
+        self.assertIn('"OpenAI: ', text)
         self.assertIn('"Account: ', text)
 
 

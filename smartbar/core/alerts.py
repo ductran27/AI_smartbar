@@ -35,7 +35,7 @@ class Alert:
 
 class AlertManager:
     def __init__(self):
-        self._fired = {}  # (account_number, metric_key) or ("agy", email, metric_key) -> window identity
+        self._fired = {}  # (account_number, metric_key) or (provider, email, metric_key) -> window identity
 
     def check(self, snapshot):
         alerts = []
@@ -50,6 +50,21 @@ class AlertManager:
                         continue  # already fired for this window
                     self._fired[key] = window
                     alerts.append(self._build(snapshot, metric))
+                else:
+                    self._fired.pop(key, None)  # re-arm after reset
+        openai_account = next(
+            (a for a in (getattr(snapshot, "openai", None) or []) if a.active and a.ok),
+            None,
+        )
+        if openai_account is not None:
+            for metric in openai_account.metrics:
+                key = ("openai", openai_account.email, metric.key)
+                if metric.pct >= threshold:
+                    window = window_identity(metric.resets_at)
+                    if self._fired.get(key) == window:
+                        continue  # already fired for this window
+                    self._fired[key] = window
+                    alerts.append(self._build_openai(openai_account, metric))
                 else:
                     self._fired.pop(key, None)  # re-arm after reset
         agy_account = next(
@@ -87,6 +102,16 @@ class AlertManager:
             lines.append("No other account available — you're on your own until this resets.")
         return Alert(title=title, body="\n".join(lines))
 
+    def _build_openai(self, account, metric):
+        title = f"OpenAI: {metric.label} — {used_pct(metric.pct)}% used"
+        lines = []
+        countdown = remaining_text(metric.resets_at) or metric.countdown
+        if countdown:
+            lines.append(f"Resets in {countdown}.")
+        if account.email:
+            lines.append(f"Account: {account.email}")
+        return Alert(title=title, body="\n".join(lines))
+
     @staticmethod
     def _best_agy_switch(accounts, threshold):
         candidates = []
@@ -119,4 +144,14 @@ class AlertManager:
                 lines.append(f"Best switch: {best.email} ({used_pct(w.pct)}% used)")
             else:
                 lines.append(f"Best switch: {best.email}")
+        return Alert(title=title, body="\n".join(lines))
+
+    def _build_openai(self, account, metric):
+        title = f"OpenAI: {metric.label} — {used_pct(metric.pct)}% used"
+        lines = []
+        countdown = remaining_text(metric.resets_at) or metric.countdown
+        if countdown:
+            lines.append(f"Resets in {countdown}.")
+        if account.email:
+            lines.append(f"Account: {account.email}")
         return Alert(title=title, body="\n".join(lines))

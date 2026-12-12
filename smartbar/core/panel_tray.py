@@ -19,7 +19,7 @@ import time
 from typing import Callable, NamedTuple
 
 from smartbar import __version__
-from smartbar.core import model, popover_layout, portable
+from smartbar.core import model, popover_layout, portable, tray_prefs
 from smartbar.core import update as update_core
 from smartbar.core.tray_controller import TrayController
 
@@ -101,6 +101,13 @@ class PanelTray:
         elif name.startswith("tab:"):
             self.provider = name.split(":", 1)[1]
             self.confirm = ""
+            self.controller.set_active_tab(self.provider)
+        elif name == "clean-junk":
+            self.confirm = ""
+            self.controller.on_kill_junk()
+        elif name == "toggle-autokill":
+            leftovers = (self.controller.system or {}).get("leftovers") or {}
+            self.controller.on_toggle_autokill(not bool(leftovers.get("autoKill")))
         elif name.startswith("confirm-remove:"):
             self.confirm = ""
             self.controller.on_remove(name.split(":", 1)[1])
@@ -160,13 +167,37 @@ class PanelTray:
                 rows += [SEPARATOR, MenuRow("OpenAI")]
                 rows += [MenuRow(model.menu_row(a)) for a in c.snapshot.openai]
             if getattr(c.snapshot, "agy", None):
-                # Read-only rows: no switcher exists for agy logins.
                 rows += [SEPARATOR, MenuRow("Gemini")]
-                rows += [MenuRow(model.menu_row(a)) for a in c.snapshot.agy]
+                for acct in c.snapshot.agy:
+                    label = model.menu_row(acct)
+                    if not acct.active and getattr(acct, "switchable", False):
+                        rows.append(MenuRow(
+                            label, lambda e=acct.email: self._on_switch_agy(e)))
+                    else:
+                        rows.append(MenuRow(label))
         rows.append(SEPARATOR)
         if c.update_pending:
             rows.append(MenuRow(f"⬆ Update to {c.update_pending}",
                                 self._on_update))
+        has_multi_ai = bool(
+            c.snapshot and (getattr(c.snapshot, "openai", None)
+                            or getattr(c.snapshot, "agy", None)))
+        if has_multi_ai:
+            sel_label = tray_prefs.status_provider_label(c.status_provider_selection())
+            rows.append(MenuRow(
+                f"◎ Status bar: {sel_label}",
+                self._on_cycle_status_provider))
+        if c.system is not None:
+            leftovers = c.system.get("leftovers") or {}
+            auto_on = bool(leftovers.get("autoKill"))
+            rows.append(MenuRow(
+                ("✓ " if auto_on else "   ") + "Auto-kill junk",
+                lambda next_on=not auto_on: c.on_toggle_autokill(next_on)))
+            junk_tokens = leftovers.get("junkTokens") or []
+            if junk_tokens:
+                rows.append(MenuRow(
+                    f"🧹 Clean {len(junk_tokens)} junk",
+                    c.on_kill_junk))
         rows.append(MenuRow("⟳ Refresh now", c._start_fetch))
         # Asks the REMOTE whether a release exists, which otherwise only the
         # updater's 6-hourly timer does. Hidden when this device has opted
@@ -187,6 +218,12 @@ class PanelTray:
             self.controller._start_fetch()
 
     # --- switch / update --------------------------------------------------
+
+    def _on_cycle_status_provider(self):
+        c = self.controller
+        nxt = tray_prefs.next_status_provider(
+            c.status_provider_selection(), c.enabled_trackers())
+        c.set_status_provider(nxt)
 
     def _on_switch(self, number):
         """From a card's "Make Active" or a text-menu row, on any thread:

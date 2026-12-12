@@ -121,9 +121,10 @@ def _rate_gate(state: dict, ident: str, now) -> tuple[bool, str]:
     return True, "idle window, all gates passed"
 
 
-def should_warm(account, now, state, fetched_at):
+def should_warm(account, now, state, fetched_at, quiet: str | None = None):
     """(bool, reason). fetched_at: aware datetime of the snapshot, or None."""
-    if in_quiet_hours(os.environ.get("SMARTBAR_WARMUP_QUIET", ""), now):
+    quiet_spec = os.environ.get("SMARTBAR_WARMUP_QUIET", "") if quiet is None else quiet
+    if in_quiet_hours(quiet_spec, now):
         return False, "quiet hours"
     # The account-state branches come BEFORE the staleness gate on purpose.
     # An account with no 5h metric has no measurement whose age could mean
@@ -150,15 +151,16 @@ def should_warm(account, now, state, fetched_at):
     return _rate_gate(state, ident, now)
 
 
-def agy_warmup_groups() -> tuple[str, ...]:
+def agy_warmup_groups(raw: str | None = None) -> tuple[str, ...]:
     """AGY 5h quota groups warmup should start, from SMARTBAR_WARMUP_AGY."""
-    raw = os.environ.get("SMARTBAR_WARMUP_AGY", "on").strip().lower()
-    if raw in ("off", "0", "false", "none"):
+    val = os.environ.get("SMARTBAR_WARMUP_AGY", "on") if raw is None else raw
+    val = val.strip().lower()
+    if val in ("off", "0", "false", "none"):
         return ()
-    if raw in ("", "on", "all", "true", "1"):
+    if val in ("", "on", "all", "true", "1"):
         return AGY_DEFAULT_GROUPS
     groups: list[str] = []
-    for token in raw.split(","):
+    for token in val.split(","):
         name = token.strip()
         if name == "claude":
             name = "3p"
@@ -206,9 +208,11 @@ def agy_window_idle(account, group: str, now) -> bool:
     return False
 
 
-def should_warm_agy(account, group: str, now, state, fetched_at) -> tuple[bool, str]:
+def should_warm_agy(account, group: str, now, state, fetched_at,
+                    quiet: str | None = None) -> tuple[bool, str]:
     """(bool, reason) for one AGY quota group on the live account."""
-    if in_quiet_hours(os.environ.get("SMARTBAR_WARMUP_QUIET", ""), now):
+    quiet_spec = os.environ.get("SMARTBAR_WARMUP_QUIET", "") if quiet is None else quiet
+    if in_quiet_hours(quiet_spec, now):
         return False, "quiet hours"
     if agy_five_hour_metric(account, group) is None:
         if account is None:

@@ -10,6 +10,7 @@ struct AppOptionsMenu: View {
     @EnvironmentObject private var openai: OpenAIStatus
     @EnvironmentObject private var agy: AgyStatus
     @EnvironmentObject private var system: SystemStatus
+    @EnvironmentObject private var warmup: WarmupStatus
     @EnvironmentObject private var updates: UpdateStatus
     @Environment(\.colorScheme) private var colorScheme
 
@@ -141,6 +142,56 @@ struct AppOptionsMenu: View {
                 ), envDisabled: system.envDisabled)
             } label: {
                 Label("Trackers", systemImage: "switch.2")
+            }
+
+            Menu {
+                Text(warmup.menuSummary)
+                Divider()
+                Toggle("Auto-warmup", isOn: Binding(
+                    get: { !warmup.paused },
+                    set: { warmup.setPaused(!$0) }
+                ))
+                Picker("Quiet hours", selection: Binding(
+                    get: { warmup.quiet },
+                    set: { warmup.setQuiet($0) }
+                )) {
+                    Text("Off").tag("")
+                    Text("23:00–05:00").tag("23-05")
+                    Text("22:00–06:00").tag("22-06")
+                    Text("00:00–07:00").tag("00-07")
+                    if !["", "23-05", "22-06", "00-07"].contains(warmup.quiet) {
+                        Text(warmup.quiet).tag(warmup.quiet)
+                    }
+                }
+                .pickerStyle(.inline)
+                if trackAgy && !agy.envDisabled {
+                    Divider()
+                    Picker("Gemini warmup", selection: Binding(
+                        get: { warmup.agyMode },
+                        set: { warmup.setAgyMode($0) }
+                    )) {
+                        Text("Gemini & Claude (3P)").tag("on")
+                        Text("Gemini only").tag("gemini")
+                        Text("Claude (3P) only").tag("3p")
+                        Text("Off").tag("off")
+                    }
+                    .pickerStyle(.inline)
+                }
+                Divider()
+                Button {
+                    warmup.warmNow {
+                        if trackClaude { store.refresh() }
+                        if trackAgy && !agy.envDisabled { agy.refresh() }
+                    }
+                } label: {
+                    Label(warmup.isRunningNow
+                          ? "Warming idle windows…"
+                          : "Warm up idle windows now",
+                          systemImage: "flame")
+                }
+                .disabled(warmup.isRunningNow)
+            } label: {
+                Label("Warmup", systemImage: "flame")
             }
 
             Divider()

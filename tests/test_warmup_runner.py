@@ -426,5 +426,78 @@ class TestRunOnceGatesPerAccount(Env):
         self.assertNotIn("stale", skips[0])
 
 
+class TestWarmupPrefsAndControls(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.saved_cache = warmup_runner.CACHE_DIR
+        self.saved_state = warmup_runner.STATE_FILE
+        self.saved_env = {
+            k: os.environ.get(k)
+            for k in ("SMARTBAR_WARMUP_QUIET", "SMARTBAR_WARMUP_AGY", "SMARTBAR_CACHE_DIR")
+        }
+        warmup_runner.CACHE_DIR = self.tmp.name
+        warmup_runner.STATE_FILE = os.path.join(self.tmp.name, "warmup-state.json")
+        os.environ.pop("SMARTBAR_WARMUP_QUIET", None)
+        os.environ.pop("SMARTBAR_WARMUP_AGY", None)
+        os.environ.pop("SMARTBAR_CACHE_DIR", None)
+
+    def tearDown(self):
+        warmup_runner.CACHE_DIR = self.saved_cache
+        warmup_runner.STATE_FILE = self.saved_state
+        for k, v in self.saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def test_prefs_roundtrip_and_status_payload(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 8, 24, 12, 0, tzinfo=timezone.utc)
+        initial = warmup_runner.status_payload(now=now)
+        self.assertFalse(initial["paused"])
+        self.assertEqual(initial["quiet"], "")
+        self.assertEqual(initial["agy"], "on")
+        self.assertEqual(initial["attemptsToday"], 0)
+        self.assertEqual(initial["summary"], "Active")
+
+        warmup_runner.save_prefs(paused=True, quiet="23-05", agy_mode="gemini")
+        updated = warmup_runner.status_payload(now=now)
+        self.assertTrue(updated["paused"])
+        self.assertEqual(updated["quiet"], "23-05")
+        self.assertEqual(updated["agy"], "gemini")
+        self.assertEqual(updated["summary"], "Paused")
+
+        # "off" clears quiet hours even when env sets a default.
+        os.environ["SMARTBAR_WARMUP_QUIET"] = "22-06"
+        warmup_runner.save_prefs(paused=False, quiet="off")
+        cleared = warmup_runner.status_payload(now=now)
+        self.assertFalse(cleared["paused"])
+        self.assertEqual(cleared["quiet"], "")
+        self.assertEqual(cleared["summary"], "Active")
+
+    def test_paused_skips_scheduled_run_but_manual_runs(self):
+        warmup_runner.save_prefs(paused=True)
+        with mock.patch.object(warmup_runner, "claude_binary",
+                               return_value="/mock/claude") as cb, \
+             mock.patch.object(warmup_runner.cswap, "fetch") as fetch, \
+             mock.patch.object(warmup_runner, "_run_agy_warmup",
+                               return_value=(0, [])) as agy_run, \
+             mock.patch.object(warmup_runner.portable, "lock",
+                               return_value=mock.Mock()):
+            self.assertEqual(warmup_runner.run_once(manual=False), 0)
+            cb.assert_not_called()
+            fetch.assert_not_called()
+            agy_run.assert_not_called()
+
+            from smartbar.core.model import Snapshot
+            fetch.return_value = Snapshot(accounts=[])
+            self.assertEqual(warmup_runner.run_once(manual=True), 0)
+            fetch.assert_called_once()
+            agy_run.assert_called_once()
+            # Manual run bypasses quiet hours by passing quiet="".
+            self.assertEqual(agy_run.call_args.kwargs.get("quiet"), "")
+
+
 if __name__ == "__main__":
     unittest.main()

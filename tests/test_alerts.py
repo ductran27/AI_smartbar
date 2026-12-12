@@ -242,5 +242,71 @@ class TestGeminiAlerts(unittest.TestCase):
         self.assertIn("Best switch: free@x.com (15% used)", alerts[0].body)
 
 
+def openai_snap(pct, resets="r1", *, active=True, ok=True,
+                email="codex@example.com", key="5h", label="5h",
+                countdown="1h 12m", claude_pct=None):
+    openai_accounts = [model.Account(
+        number=1, email=email, active=active, ok=ok,
+        status="ok" if ok else "signed_out", provider="openai",
+        metrics=[model.Metric(
+            key=key, label=label, short=key, pct=pct,
+            resets_at=resets, countdown=countdown,
+        )],
+    )]
+    claude_accounts = []
+    if claude_pct is not None:
+        claude_accounts.append(model.Account(
+            number=1, email="a@x.com", active=True,
+            metrics=[model.Metric(
+                key="5h", label="5h", short="5h", pct=claude_pct,
+                resets_at="c1", countdown="2h 0m",
+            )],
+        ))
+    return model.Snapshot(accounts=claude_accounts, openai=openai_accounts)
+
+
+class TestOpenAIAlerts(unittest.TestCase):
+    def setUp(self):
+        os.environ.pop("SMARTBAR_TEST_THRESHOLD", None)
+        self.mgr = AlertManager()
+
+    def tearDown(self):
+        os.environ.pop("SMARTBAR_TEST_THRESHOLD", None)
+
+    def test_fires_once_at_threshold(self):
+        alerts = self.mgr.check(openai_snap(92))
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0].title, "OpenAI: 5h — 92% used")
+        self.assertEqual(
+            alerts[0].body, "Resets in 1h 12m.\nAccount: codex@example.com")
+        self.assertEqual(self.mgr.check(openai_snap(95)), [])
+
+    def test_rearm_on_drop_below_and_new_window(self):
+        self.assertEqual(len(self.mgr.check(openai_snap(92, resets="r1"))), 1)
+        self.assertEqual(self.mgr.check(openai_snap(10, resets="r1")), [])
+        self.assertEqual(len(self.mgr.check(openai_snap(91, resets="r1"))), 1)
+        self.assertEqual(len(self.mgr.check(openai_snap(93, resets="r2"))), 1)
+
+    def test_subsecond_drift_does_not_refire(self):
+        self.assertEqual(
+            len(self.mgr.check(
+                openai_snap(92, resets="2026-08-24T17:00:00.617540+00:00"))),
+            1)
+        self.assertEqual(
+            self.mgr.check(
+                openai_snap(94, resets="2026-08-24T16:59:59.912345+00:00")),
+            [])
+
+    def test_ignores_inactive_or_not_ok(self):
+        self.assertEqual(self.mgr.check(openai_snap(95, active=False, ok=True)), [])
+        self.assertEqual(self.mgr.check(openai_snap(95, active=True, ok=False)), [])
+
+    def test_fires_independently_alongside_claude(self):
+        alerts = self.mgr.check(openai_snap(92, claude_pct=93))
+        self.assertEqual(len(alerts), 2)
+        self.assertTrue(alerts[0].title.startswith("Claude: "))
+        self.assertTrue(alerts[1].title.startswith("OpenAI: "))
+
+
 if __name__ == "__main__":
     unittest.main()

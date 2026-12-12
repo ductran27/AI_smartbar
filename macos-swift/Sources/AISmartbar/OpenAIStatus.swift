@@ -54,6 +54,7 @@ final class OpenAIStatus: ObservableObject {
     private var timer: Timer?
     private var generation = 0  // stamps fetches; a removal supersedes them
     private var lastStarted: Date?
+    private let alerts = OpenAIAlertTracker()
     private(set) var isBackgroundMode = false
 
     private struct FetchResult {
@@ -140,6 +141,9 @@ final class OpenAIStatus: ObservableObject {
                     self.accounts = fetched.accounts
                     self.icon = MenuBarIcon.image(
                         for: self.activeAccount?.pillStates ?? [])
+                }
+                for alert in self.alerts.check(self.accounts) {
+                    UsageStore.notify(title: alert.title, body: alert.body)
                 }
             }
         }

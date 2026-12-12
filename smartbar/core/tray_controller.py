@@ -40,7 +40,17 @@ import threading
 import time
 
 from smartbar import presence_client, sysmon_runner
-from smartbar.core import agy, codex, cswap, model, plan, portable, presence, sysmon
+from smartbar.core import (
+    agy,
+    codex,
+    cswap,
+    model,
+    plan,
+    portable,
+    presence,
+    sysmon,
+    tray_prefs,
+)
 from smartbar.core import update as update_core
 from smartbar.core.alerts import Alert, AlertManager
 from smartbar.core.recapture import RecapturePolicy
@@ -169,10 +179,13 @@ class TrayController:
         marshaled) not WHAT it does.
     """
 
-    def __init__(self, host: TrayHost):
+    def __init__(self, host: TrayHost, prefs: dict | None = None):
         self.host = host
         self.alerts = AlertManager()
         self.recapture = RecapturePolicy()
+        self.prefs = tray_prefs.normalize(prefs) if prefs is not None else tray_prefs.load()
+        self.active_tab = "claude"
+        self.last_ai_tab = "claude"
 
         self.snapshot = None
         self.failures = 0
@@ -201,6 +214,136 @@ class TrayController:
         self.system = None       # latest System-tab payload, or None (off)
         self._sysmon_fired = set()   # alert keys already notified (fire-once)
         self._sysmon_busy = False    # a sysmon sample is in flight
+
+    # --- tracker & status-bar preferences --------------------------------
+
+    def tracker_enabled(self, provider: str) -> bool:
+        return bool(self.prefs["track"].get(provider, True))
+
+    def enabled_trackers(self) -> set[str]:
+        return {p for p in tray_prefs.PROVIDERS if self.tracker_enabled(p)}
+
+    def status_provider_selection(self) -> str:
+        return self.prefs["statusProvider"]
+
+    def agy_scope(self) -> str:
+        return self.prefs["agyScope"]
+
+    def _active_for(self, snap, provider: str):
+        if snap is None:
+            return None
+        if provider == "claude":
+            return snap.active_account
+        if provider == "openai":
+            return next((a for a in (getattr(snap, "openai", None) or [])
+                         if a.active), None)
+        if provider == "agy":
+            return next((a for a in (getattr(snap, "agy", None) or [])
+                         if a.active), None)
+        return None
+
+    def _status_presentation(self, snap) -> tuple[list, str]:
+        enabled = self.enabled_trackers()
+        with_data: set[str] = set()
+        worst_by_provider: dict[str, float] = {}
+        claude_acct = self._active_for(snap, "claude") if "claude" in enabled else None
+        openai_acct = self._active_for(snap, "openai") if "openai" in enabled else None
+        agy_acct = self._active_for(snap, "agy") if "agy" in enabled else None
+        scope = self.agy_scope()
+
+        if claude_acct is not None:
+            with_data.add("claude")
+            w = model.worst(claude_acct)
+            if w is not None:
+                worst_by_provider["claude"] = w.pct
+        if openai_acct is not None:
+            with_data.add("openai")
+            w = model.worst(openai_acct)
+            if w is not None:
+                worst_by_provider["openai"] = w.pct
+        if agy_acct is not None:
+            with_data.add("agy")
+            pct = tray_prefs.agy_worst_pct(agy_acct, scope)
+            if pct is not None:
+                worst_by_provider["agy"] = pct
+
+        provider = tray_prefs.resolve_status_provider(
+            selection=self.status_provider_selection(),
+            active_tab=self.active_tab,
+            last_ai_tab=self.last_ai_tab,
+            enabled=enabled,
+            with_data=with_data,
+            worst_pct_by_provider=worst_by_provider,
+        )
+
+        if provider == "system":
+            return [], "AI smartbar · System monitor"
+        if provider == "agy":
+            states = tray_prefs.agy_pill_states(agy_acct, scope)
+        elif provider == "openai":
+            states = model.pill_states(openai_acct) if openai_acct else []
+        else:
+            states = model.pill_states(claude_acct) if claude_acct else []
+
+        entries = []
+        if "claude" in enabled and (provider == "claude" or claude_acct is not None):
+            entries.append(("claude", "Claude", model.title_line(claude_acct)))
+        if "openai" in enabled and (provider == "openai" or openai_acct is not None):
+            entries.append(("openai", "OpenAI", model.title_line(openai_acct)))
+        if "agy" in enabled and (provider == "agy" or agy_acct is not None):
+            entries.append(("agy", "Gemini", model.title_line(agy_acct)))
+        title = tray_prefs.multi_provider_tooltip(provider, entries)
+        return states, title
+
+    def _repaint_status_bar(self) -> None:
+        states, title = self._status_presentation(self.snapshot)
+        self.host.set_icon(states, bool(self.update_pending))
+        self.host.set_title(title)
+
+    def set_tracker_enabled(self, provider: str, enabled: bool) -> bool:
+        if provider not in tray_prefs.PROVIDERS:
+            return False
+        if not enabled and not tray_prefs.can_disable(provider, self.enabled_trackers()):
+            return False
+        self.prefs["track"][provider] = bool(enabled)
+        self.prefs = tray_prefs.save(self.prefs)
+        if not enabled:
+            if provider == "system":
+                self.system = None
+            elif self.snapshot is not None:
+                if provider == "claude":
+                    self.snapshot.accounts = []
+                elif provider == "openai":
+                    self.snapshot.openai = []
+                elif provider == "agy":
+                    self.snapshot.agy = []
+        self._repaint_status_bar()
+        self.host.rebuild_menu()
+        if self.host.has_panel and self.host.panel_visible():
+            self.host.refresh_panel()
+        if enabled:
+            if provider == "system":
+                self.sysmon_tick()
+            else:
+                self._start_fetch()
+        return True
+
+    def set_status_provider(self, selection: str) -> None:
+        self.prefs = tray_prefs.save({**self.prefs, "statusProvider": selection})
+        self._repaint_status_bar()
+        self.host.rebuild_menu()
+
+    def set_agy_scope(self, scope: str) -> None:
+        self.prefs = tray_prefs.save({**self.prefs, "agyScope": scope})
+        self._repaint_status_bar()
+        self.host.rebuild_menu()
+
+    def set_active_tab(self, tab: str) -> None:
+        self.active_tab = tab or "claude"
+        if self.active_tab in tray_prefs.AI_PROVIDERS:
+            self.last_ai_tab = self.active_tab
+        if self.status_provider_selection() == tray_prefs.FOLLOW_TAB:
+            self._repaint_status_bar()
 
     # --- pending-update reading -----------------------------------------
 
@@ -276,6 +419,11 @@ class TrayController:
     def _fetch(self, generation: int) -> None:
         """Worker thread: does the I/O, touches nothing on `self.host`
         directly — every outcome is handed to the UI thread instead."""
+        if not self.tracker_enabled("claude"):
+            snap = model.Snapshot(accounts=[])
+            self._decorate(snap)
+            self.host.call_on_ui_thread(self._apply_snapshot, snap, generation)
+            return
         try:
             snap = cswap.fetch(fresh=True)
         except cswap.CswapError as exc:
@@ -295,8 +443,7 @@ class TrayController:
         self._decorate(snap)
         self.host.call_on_ui_thread(self._apply_snapshot, snap, generation)
 
-    @staticmethod
-    def _decorate(snap) -> None:
+    def _decorate(self, snap) -> None:
         """Stamp device counts and plan badges onto the accounts (the menu
         rows and the panel name accounts through model.account_label) and
         read the ChatGPT/AGY accounts onto the snapshot's separate lists. All
@@ -304,14 +451,19 @@ class TrayController:
         do not re-run `agy usage` every minute. A failure here must never
         cost the Claude rows: logged and skipped."""
         try:
-            presence.apply_counts(snap, presence_client.counts())
-            plan.apply_plans(snap, plan.plans_by_account())
-            snap.openai = codex.accounts()
+            if self.tracker_enabled("claude"):
+                presence.apply_counts(snap, presence_client.counts())
+                plan.apply_plans(snap, plan.plans_by_account())
+            snap.openai = codex.accounts() if self.tracker_enabled("openai") else []
         except Exception:
             log.exception("could not add device counts, plans or ChatGPT accounts")
         try:
-            snap.agy = agy.accounts()
-            snap.agy_error = agy.last_error()
+            if self.tracker_enabled("agy"):
+                snap.agy = agy.accounts()
+                snap.agy_error = agy.last_error()
+            else:
+                snap.agy = []
+                snap.agy_error = ""
         except Exception:
             log.exception("could not add AGY accounts")
 
@@ -338,12 +490,12 @@ class TrayController:
             presence_client.beat(snap)
         if snap.schema_warning:
             log.warning("%s", snap.schema_warning)
-        account = snap.active_account
         # Cheap local file read; keeps the badge and the menu row in step
         # with whatever the update agent last decided.
         self._pending_update()
-        self.host.set_icon(model.pill_states(account), bool(self.update_pending))
-        self.host.set_title(model.title_line(account))
+        states, title = self._status_presentation(snap)
+        self.host.set_icon(states, bool(self.update_pending))
+        self.host.set_title(title)
         self.host.rebuild_menu()
         if self.host.has_panel and self.host.panel_visible():
             self.host.refresh_panel()
@@ -528,7 +680,7 @@ class TrayController:
         # windows/tray.py simply never schedules this; see its note). A
         # `sys.platform` check here broke this module's own rule and made
         # every core test that drives a tick fail on the Windows CI leg.
-        if not sysmon.enabled():
+        if not sysmon.enabled() or not self.tracker_enabled("system"):
             self.system = None
             return
         if self._sysmon_busy:
@@ -592,6 +744,54 @@ class TrayController:
             if not ok:
                 self.host.call_on_ui_thread(self._set_action_error,
                                             f"Kill failed: {error}")
+            self.host.call_on_ui_thread(self.sysmon_tick)
+        threading.Thread(target=run, daemon=True).start()
+
+    def on_kill_junk(self) -> None:
+        """Kill all safe orphaned junk trees in the System tab, optimistically
+        removing them and re-ticking afterwards."""
+        self.action_error = ""
+        if self.system is not None:
+            leftovers = self.system.get("leftovers")
+            if leftovers:
+                safe = set(leftovers.get("junkTokens") or [])
+                if safe:
+                    leftovers["rows"] = [row for row in leftovers.get("rows", [])
+                                         if row.get("token") not in safe]
+                    leftovers["junkTokens"] = []
+        if self.host.has_panel and self.host.panel_visible():
+            self.host.refresh_panel()
+
+        def run():
+            try:
+                ok, _killed, error = sysmon_runner.kill_all_junk()
+            except Exception as exc:
+                log.exception("kill junk failed unexpectedly")
+                ok, error = False, f"{type(exc).__name__}: {exc}"
+            if not ok:
+                self.host.call_on_ui_thread(self._set_action_error,
+                                            f"Clean failed: {error}")
+            self.host.call_on_ui_thread(self.sysmon_tick)
+        threading.Thread(target=run, daemon=True).start()
+
+    def on_toggle_autokill(self, enabled: bool) -> None:
+        """Persist the System tab auto-kill toggle and update local state."""
+        self.action_error = ""
+        if self.system is not None:
+            leftovers = self.system.get("leftovers")
+            if leftovers is not None:
+                leftovers["autoKill"] = bool(enabled)
+        self.host.rebuild_menu()
+        if self.host.has_panel and self.host.panel_visible():
+            self.host.refresh_panel()
+
+        def run():
+            try:
+                sysmon_runner.save_autokill_override(bool(enabled))
+            except Exception as exc:
+                log.exception("auto-kill toggle failed")
+                self.host.call_on_ui_thread(self._set_action_error,
+                                            f"Auto-kill toggle failed: {exc}")
             self.host.call_on_ui_thread(self.sysmon_tick)
         threading.Thread(target=run, daemon=True).start()
 
@@ -670,9 +870,8 @@ class TrayController:
                              urgency="normal")
             # Repaint: the update-pending badge is driven by update_pending,
             # so a check that just found a release has to make it appear.
-            account = self.snapshot.active_account if self.snapshot else None
-            self.host.set_icon(model.pill_states(account) if account else [],
-                               bool(self.update_pending))
+            states, _ = self._status_presentation(self.snapshot)
+            self.host.set_icon(states, bool(self.update_pending))
             self.host.rebuild_menu()
         except Exception:
             log.exception("host repaint after the update check failed")

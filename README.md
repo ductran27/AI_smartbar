@@ -53,7 +53,7 @@ cd ~/tools/AI_smartbar
 That's it — the icon appears in your menu bar within a minute, and updates itself automatically. Uninstall with `--uninstall` (or `-Uninstall` on Windows).
 
 <details>
-<summary><b>More screenshots</b> — light appearance, ChatGPT tab, System tab</summary>
+<summary><b>More screenshots</b> — light appearance, ChatGPT tab, Gemini tab, System tab</summary>
 
 <br>
 
@@ -61,8 +61,10 @@ That's it — the icon appears in your menu bar within a minute, and updates its
 | :---: | :---: |
 | **Claude · dark** | **Claude · light** |
 | <img src="assets/screenshot-claude-dark.png" width="330" alt="Claude tab in dark appearance"> | <img src="assets/screenshot-claude-light.png" width="330" alt="Claude tab in light appearance"> |
-| **ChatGPT / Codex** | **System tab (CPU, memory, leftover processes)** |
-| <img src="assets/screenshot-openai.png" width="330" alt="ChatGPT and Codex usage tab"> | <img src="assets/screenshot-system.png" width="330" alt="System tab showing CPU cores and process list"> |
+| **ChatGPT / Codex** | **Gemini (`agy`)** |
+| <img src="assets/screenshot-openai.png" width="330" alt="ChatGPT and Codex usage tab"> | <img src="assets/screenshot-gemini.png" width="330" alt="Gemini and 3P Claude usage tab"> |
+| **System tab (CPU, memory, leftover processes)** | |
+| <img src="assets/screenshot-system.png" width="330" alt="System tab showing CPU cores and process list"> | |
 
 </details>
 
@@ -135,7 +137,7 @@ All the details below are optional reading. Most users don't need to touch any o
 
 ### Platform status
 
-**macOS:** Native SwiftUI app, live-verified (v1.3.5), macOS 13+. Needs Xcode Command Line Tools for build only. Light and dark appearances both supported.
+**macOS:** Native SwiftUI app, live-verified (v1.5.1), macOS 13+. Needs Xcode Command Line Tools for build only. Light and dark appearances both supported.
 
 **Linux:** The same unit-tested panel painted with cairo (not GTK). Live-tested on XFCE/GNOME; should work on any distro with Python 3, GTK3 bindings, AyatanaAppIndicator3 and a StatusNotifier-capable tray. See [The Linux panel details](#the-linux-panel) for hotkeys and configuration.
 
@@ -181,8 +183,8 @@ Numbers are % USED (same scale as /usage). ▌ marks the ACTIVE account.
 - **One-click switching** — `Make Active` flips the account instantly. New sessions pick it up; running ones don't.
 - **Remove an account** — hover a card and click the ✕ that appears. Claude removal runs `cswap remove`; OpenAI removal just forgets the card.
 - **Device presence** (macOS) — hover a card's header to see how many of your devices have that account active right now, all burning the same budget. Only shown if >1 device.
-- **ChatGPT / Codex tab** — automatically appears when you sign in with Codex. Read-only (no switch); numbers update as Codex works. Remembers signed-out accounts and forgets them on hover.
-- **System tab** (macOS/Linux only) — per-core CPU, 60-minute history, memory, and orphaned processes from dead AI sessions. Click a ✕ to kill junk cleanly; enable auto-kill with `SMARTBAR_SYSMON_AUTOKILL=on`.
+- **ChatGPT / Codex tab** — automatically appears when you sign in with Codex. Read-only (no switch); numbers update as Codex works, with fire-once threshold notifications at the red threshold. Remembers signed-out accounts and forgets them on hover.
+- **System tab** (macOS/Linux only) — per-core CPU, 60-minute history, memory, and orphaned processes from dead AI sessions. Click a ✕ to kill one process, click **Clean** to remove all safe junk orphans at once, or toggle **Auto-kill** directly in the System tab (or set `SMARTBAR_SYSMON_AUTOKILL=on`).
 - **⌃⌥A hotkey** (macOS/Windows) to open the panel from anywhere (no permission needed).
 - **Adaptive polling** — 60s when something is near a limit, 180s when calm. Respects claude-swap's per-account budget; never exceeds the API rate limit.
 - **Self-updating** — every device checks at login and every 6 hours. A red dot appears on the icon when an update is waiting; click **Update to vX.Y.Z** to apply it. Rolls back if it fails, never touches uncommitted work.
@@ -283,8 +285,8 @@ When [Antigravity CLI (`agy`)](https://antigravity.dev/) is signed in, a **Gemin
 What are your AI sessions costing the machine right now, and what did dead ones leave behind?
 
 - **Vitals:** Per-core CPU strip (one column per core), 60-minute history (drawn from the background poll, with gaps for sleep), memory %.
-- **Leftovers:** Junk (allowlisted orphans like headless Chrome, esbuild), idle (orphaned dev servers), and busy (everything else working hard). Click a ✕ to kill one cleanly (SIGTERM, then SIGKILL after 3s). Kill is guarded — can only touch your own processes, never live Claude/Codex, never AI smartbar itself.
-- **Auto-kill:** Enable with `SMARTBAR_SYSMON_AUTOKILL=on` to clean up junk orphans automatically after 5 minutes (logged and notified). Opt-in because unattended process killing is a strong action.
+- **Leftovers:** Junk (allowlisted orphans like headless Chrome, esbuild), idle (orphaned dev servers), and busy (everything else working hard). Click a ✕ to kill one cleanly (SIGTERM, then SIGKILL after 3s), or click **Clean** in the Leftovers header to remove all safe junk orphans with inline confirmation (never touches dev servers or live sessions). Kill is guarded — can only touch your own processes, never live Claude/Codex, never AI smartbar itself.
+- **Auto-kill:** Toggle **Auto-kill** directly at the bottom of the Leftovers card (persisted in `<cache>/sysmon-prefs.json`) or set `SMARTBAR_SYSMON_AUTOKILL=on` to clean up junk orphans automatically after 5 minutes (logged and notified). Opt-in because unattended process killing is a strong action.
 
 Disable entirely with `SMARTBAR_SYSMON=off`.
 
@@ -386,6 +388,8 @@ The warmup agent checks every 10 minutes. For every registered Claude account wh
 # Linux: add this to crontab
 */10 * * * * ~/tools/AI_smartbar/bin/ai-smartbar --warmup-once
 ```
+
+**In-app controls (macOS):** Open **More options → Warmup** to check today's ping summary, pause or resume scheduled warmups, pick quiet hours (`23:00–05:00`, `22:00–06:00`, `00:00–07:00`, or Off), set Gemini warmup scope, or click **Warm up idle windows now** to start any idle 5h windows immediately.
 
 **Gates before pinging:** window is actually idle, usage data is fresh (≤30 min), 30-min per-account cooldown, daily cap (`SMARTBAR_WARMUP_DAILY_CAP`), optional quiet hours (`SMARTBAR_WARMUP_QUIET`), and 3-failure brake. All attempts are logged to `~/.cache/ai-smartbar/warmup.log`.
 
