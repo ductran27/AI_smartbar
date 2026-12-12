@@ -288,13 +288,20 @@ def _card(shapes, hits, s, account, top, now, hover, confirm=""):
         keep_l = _button(shapes, hits, s, "cancel-remove", inner_r, button_cy,
                          "Keep", hover=hover, tooltip="Keep this account")
         # Wording from AccountCardView.confirmHeader's Remove button's
-        # .help(), which differs by provider: an OpenAI card has no
-        # re-registration story.
-        confirm_tip = (
-            "Forget this card (labels and last numbers). Signing in with "
-            "Codex brings it back" if provider == "openai" else
-            f"Deletes claude-swap's stored credential backup for slot "
-            f"{account.number}. Signing in as this account re-registers it")
+        # .help(), which differs by provider: non-Claude cards have no
+        # cswap re-registration story.
+        if provider == "openai":
+            confirm_tip = (
+                "Forget this card (labels and last numbers). Signing in with "
+                "Codex brings it back")
+        elif provider == "agy":
+            confirm_tip = (
+                "Forget this card (labels and last numbers). Signing in with "
+                "agy brings it back")
+        else:
+            confirm_tip = (
+                f"Deletes claude-swap's stored credential backup for slot "
+                f"{account.number}. Signing in as this account re-registers it")
         _button(shapes, hits, s, f"confirm-remove:{pid}", keep_l - 8,
                 button_cy, "Remove", hover=hover, danger=True,
                 tooltip=confirm_tip)
@@ -775,8 +782,8 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
     both, so nothing about WHERE anything lands can differ between
     appearances, and a hit rect measured in one is valid in the other.
 
-    `provider` selects the visible tab ("claude"/"openai"); "" auto-resolves
-    to Claude when it has accounts, else OpenAI.
+    `provider` selects the visible tab ("claude"/"openai"/"agy"/"system"); ""
+    auto-resolves to Claude when it has accounts, else OpenAI, else AGY.
 
     The tab row exists to choose BETWEEN providers, so it appears only when
     both of them actually have accounts — one provider means one pill, which
@@ -857,6 +864,7 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
     cursor = t.PAD + t.HEADER_H + t.SECTION_GAP
     accounts = list(snapshot.accounts) if snapshot is not None else []
     openai = list(getattr(snapshot, "openai", []) or []) if snapshot else []
+    agy_accounts = list(getattr(snapshot, "agy", []) or []) if snapshot else []
     # Which tabs exist: a provider gets a pill only when it has something to
     # show. System rides the same row (its payload is passed in when the
     # feature is on), so the row rule generalises from "both providers" to
@@ -867,6 +875,8 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
         tabs.append(("claude", "Claude"))
     if openai:
         tabs.append(("openai", "OpenAI"))
+    if agy_accounts:
+        tabs.append(("agy", "AGY"))
     if system is not None:
         # The payload's own count (from the FULL junk set), not a count of
         # the 8 rows the panel displays — 9 burning orphans read "System · 8"
@@ -883,6 +893,8 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
         selected = "claude"
     elif openai:
         selected = "openai"
+    elif agy_accounts:
+        selected = "agy"
     elif system is not None:
         selected = "system"
     else:
@@ -902,7 +914,8 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
         for name, text in tabs:
             current = name == selected
             label_w = t.text_width(text, t.SIZE_CAPTION, bold=current)
-            inset = (width - (t.TAB_MARK + t.TAB_MARK_GAP + label_w)) / 2
+            content_w = t.TAB_MARK + t.TAB_MARK_GAP + label_w
+            inset = max(4.0, (width - content_w) / 2)
             hit_name = f"tab:{name}"
             # Faded / not-faded, not colored: the selected provider is full
             # strength and the other recedes (mirrored by tabButton in
@@ -926,8 +939,11 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
             mark_cx = x + inset + t.TAB_MARK / 2
             shapes.append(t.Glyph(name, mark_cx, cy, t.TAB_MARK, color))
             label_x = x + inset + t.TAB_MARK + t.TAB_MARK_GAP
+            max_label_w = max(0.0, width - inset - 4.0
+                              - t.TAB_MARK - t.TAB_MARK_GAP)
             shapes.append(t.Label(label_x, cy, text, size=t.SIZE_CAPTION,
-                                  bold=current, color=color))
+                                  bold=current, color=color,
+                                  max_width=max_label_w))
             tip = ("Show machine vitals and leftover processes"
                    if name == "system" else f"Show {text} accounts")
             hits.append(t.Hit(hit_name, x, cy - t.BUTTON_H / 2, width,
@@ -964,7 +980,7 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
         state_text = ""
         if snapshot is None:
             state_text = error or "Loading usage…"
-        elif not accounts and not openai:
+        elif not accounts and not openai and not agy_accounts:
             state_text = NO_ACCOUNTS
         if state_text:
             lines = _lines_for_width(state_text, right - t.PAD)
@@ -980,7 +996,12 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
         # account cards; the footer below is shared with the account path.
         cursor = _system_view(shapes, hits, s, system, cursor, hover, confirm)
     else:
-        cards = accounts if selected == "claude" else openai
+        if selected == "claude":
+            cards = accounts
+        elif selected == "openai":
+            cards = openai
+        else:
+            cards = agy_accounts
         if snapshot is None:
             text_ = error or "Loading usage…"
             lines = _lines_for_width(text_, right - t.PAD)

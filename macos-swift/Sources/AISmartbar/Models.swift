@@ -164,9 +164,10 @@ struct Metric: Identifiable, Equatable {
 /// cswap tells us, so they get nil here rather than a guessed length
 /// paceFraction() could silently be wrong about.
 private func metricWindowSeconds(forKey key: String) -> Double? {
-    guard let range = key.range(of: #"^(\d+)[hd]$"#, options: .regularExpression)
+    guard key.range(of: #"^(?:[a-z0-9_-]+:)?(\d+)[hd]$"#, options: .regularExpression) != nil
     else { return nil }
-    let digits = key[range.lowerBound..<key.index(before: range.upperBound)]
+    let span = key.split(separator: ":").last ?? Substring(key)
+    let digits = span.dropLast()
     guard let amount = Double(digits) else { return nil }
     return amount * (key.hasSuffix("d") ? 86400 : 3600)
 }

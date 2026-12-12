@@ -1,0 +1,310 @@
+"""Unit, CLI, and Swift-parity tests for smartbar.core.agy (Antigravity CLI)."""
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+from smartbar.core import agy, model, popover_layout
+
+REPO = Path(__file__).resolve().parent.parent
+SWIFT_DIR = REPO / "macos-swift" / "Sources" / "AISmartbar"
+
+
+def _sample_usage(now: datetime, *, gem_5h_rem=0.89625, gem_wk_rem=0.39395,
+                  tp_5h_rem=1.0, tp_wk_rem=1.0) -> str:
+    def iso(delta: timedelta) -> str:
+        return (now + delta).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    return json.dumps({
+        "conversation_id": "",
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {
+                                "id": "gemini-weekly",
+                                "name": "Weekly Limit Remaining",
+                                "window": "weekly",
+                                "remaining_fraction": gem_wk_rem,
+                                "reset_time": iso(timedelta(hours=16, minutes=45)),
+                            },
+                            {
+                                "id": "gemini-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "remaining_fraction": gem_5h_rem,
+                                "reset_time": iso(timedelta(minutes=29)),
+                            },
+                        ],
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {
+                                "id": "3p-weekly",
+                                "name": "Weekly Limit Remaining",
+                                "window": "weekly",
+                                "remaining_fraction": tp_wk_rem,
+                                "reset_time": iso(timedelta(days=7)),
+                            },
+                            {
+                                "id": "3p-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "remaining_fraction": tp_5h_rem,
+                                "reset_time": iso(timedelta(hours=5)),
+                            },
+                        ],
+                    },
+                ],
+            },
+        },
+    })
+
+
+class _AgyEnv(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cache = Path(self.tmp.name) / "cache"
+        self.cache.mkdir()
+        self.env = mock.patch.dict(
+            os.environ,
+            {"SMARTBAR_CACHE_DIR": str(self.cache),
+             "SMARTBAR_AGY": "on",
+             "SMARTBAR_AGY_BIN": ""})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+
+class TestParsing(unittest.TestCase):
+    def test_parse_login_status_extracts_email(self):
+        self.assertEqual(
+            agy.parse_login_status("Signed in as dev@gmail.com (Google OAuth).\n"),
+            "dev@gmail.com")
+        self.assertEqual(
+            agy.parse_login_status("Signed in as a@corp.io."),
+            "a@corp.io")
+        self.assertIsNone(agy.parse_login_status("Not signed in."))
+        self.assertIsNone(agy.parse_login_status(""))
+
+    def test_parse_usage_converts_remaining_fraction_to_pct_used(self):
+        now = datetime(2026, 12, 12, 5, 0, tzinfo=timezone.utc)
+        metrics = agy.parse_usage(_sample_usage(now), now=now)
+        self.assertEqual(
+            sorted(metrics), ["3p:5h", "3p:7d", "gemini:5h", "gemini:7d"])
+        self.assertAlmostEqual(metrics["gemini:5h"]["pct"], 10.4, places=1)
+        self.assertAlmostEqual(metrics["gemini:7d"]["pct"], 60.6, places=1)
+        self.assertEqual(metrics["3p:5h"]["pct"], 0.0)
+        self.assertEqual(metrics["3p:7d"]["pct"], 0.0)
+        self.assertEqual(metrics["gemini:5h"]["label"], "Gemini 5h")
+        self.assertEqual(metrics["gemini:7d"]["label"], "Gemini 7d")
+        self.assertEqual(metrics["3p:5h"]["label"], "3P 5h")
+        self.assertEqual(metrics["3p:7d"]["label"], "3P 7d")
+
+    def test_parse_usage_zeroes_past_reset_window(self):
+        now = datetime(2026, 12, 12, 5, 0, tzinfo=timezone.utc)
+        raw = json.dumps({
+            "status": "SUCCESS",
+            "command": {"name": "usage", "data": {"groups": [{
+                "name": "Gemini Models",
+                "buckets": [{
+                    "id": "gemini-5h",
+                    "window": "5h",
+                    "remaining_fraction": 0.2,
+                    "reset_time": "2026-12-12T04:00:00Z",
+                }],
+            }]}},
+        })
+        metrics = agy.parse_usage(raw, now=now)
+        self.assertEqual(metrics["gemini:5h"]["pct"], 0.0)
+        self.assertEqual(metrics["gemini:5h"]["resets_at"], "")
+
+    def test_parse_usage_rejects_error_status_or_bad_json(self):
+        with self.assertRaises(agy._ProbeError):
+            agy.parse_usage("not json")
+        with self.assertRaises(agy._ProbeError):
+            agy.parse_usage(json.dumps({"status": "ERROR"}))
+        with self.assertRaises(agy._ProbeError):
+            agy.parse_usage(json.dumps({"status": "SUCCESS", "command": {}}))
+
+
+class TestSyncAndRegistry(_AgyEnv):
+    def test_kill_switch_hides_accounts_and_skips_binary(self):
+        with mock.patch.dict(os.environ, {"SMARTBAR_AGY": "off"}), \
+             mock.patch.object(agy, "_binary") as probe:
+            self.assertEqual(agy.accounts(fresh=True), [])
+        probe.assert_not_called()
+
+    def test_sync_orders_metrics_and_caches_until_poll_interval(self):
+        now = datetime(2026, 12, 12, 5, 0, tzinfo=timezone.utc)
+        with mock.patch.object(agy, "_binary", return_value="/bin/agy"), \
+             mock.patch.object(agy, "login", return_value="a@x.com") as m_login, \
+             mock.patch.object(agy, "fetch_usage",
+                               return_value=agy.parse_usage(_sample_usage(now), now=now)) as m_usage:
+            accts = agy.accounts(now=now, fresh=False)
+            self.assertEqual(len(accts), 1)
+            self.assertEqual(accts[0].email, "a@x.com")
+            self.assertEqual(accts[0].provider, "agy")
+            self.assertTrue(accts[0].active)
+            self.assertEqual(
+                [m.key for m in accts[0].metrics],
+                ["gemini:5h", "gemini:7d", "3p:5h", "3p:7d"])
+            # Within poll interval: cached, no second CLI call.
+            accts_cached = agy.accounts(now=now + timedelta(seconds=60), fresh=False)
+            self.assertEqual(len(accts_cached), 1)
+            self.assertEqual(m_login.call_count, 1)
+            self.assertEqual(m_usage.call_count, 1)
+            # Past poll interval: re-polled.
+            agy.accounts(now=now + timedelta(seconds=200), fresh=False)
+            self.assertEqual(m_login.call_count, 2)
+            self.assertEqual(m_usage.call_count, 2)
+
+    def test_transient_probe_error_preserves_last_good_cache(self):
+        now = datetime(2026, 12, 12, 5, 0, tzinfo=timezone.utc)
+        with mock.patch.object(agy, "_binary", return_value="/bin/agy"), \
+             mock.patch.object(agy, "login", return_value="a@x.com"), \
+             mock.patch.object(agy, "fetch_usage",
+                               return_value=agy.parse_usage(_sample_usage(now), now=now)):
+            agy.accounts(now=now, fresh=True)
+        with mock.patch.object(agy, "_binary", return_value="/bin/agy"), \
+             mock.patch.object(agy, "login", side_effect=agy._ProbeError("offline")):
+            accts = agy.accounts(now=now + timedelta(minutes=10), fresh=True)
+        self.assertEqual(len(accts), 1)
+        self.assertEqual(accts[0].email, "a@x.com")
+        self.assertTrue(accts[0].active)
+
+    def test_sign_out_remembers_account_and_allows_removal(self):
+        now = datetime(2026, 12, 12, 5, 0, tzinfo=timezone.utc)
+        with mock.patch.object(agy, "_binary", return_value="/bin/agy"), \
+             mock.patch.object(agy, "login", return_value="a@x.com"), \
+             mock.patch.object(agy, "fetch_usage",
+                               return_value=agy.parse_usage(_sample_usage(now), now=now)):
+            agy.accounts(now=now, fresh=True)
+        # Active account cannot be removed.
+        with self.assertRaises(ValueError):
+            agy.remove_account("a@x.com")
+        # Sign out -> remembered read-only card.
+        with mock.patch.object(agy, "_binary", return_value="/bin/agy"), \
+             mock.patch.object(agy, "login", return_value=None):
+            accts = agy.accounts(now=now + timedelta(minutes=1), fresh=True)
+        self.assertEqual(len(accts), 1)
+        self.assertFalse(accts[0].active)
+        self.assertEqual(accts[0].status, "signed_out")
+        # Now removable.
+        agy.remove_account("a@x.com")
+        with mock.patch.object(agy, "_binary", return_value="/bin/agy"), \
+             mock.patch.object(agy, "login", return_value=None):
+            self.assertEqual(agy.accounts(now=now + timedelta(minutes=2), fresh=True), [])
+
+    def test_payload_is_display_ready(self):
+        now = datetime(2026, 12, 12, 5, 0, tzinfo=timezone.utc)
+        with mock.patch.object(agy, "_binary", return_value="/bin/agy"), \
+             mock.patch.object(agy, "login", return_value="a@x.com"), \
+             mock.patch.object(agy, "fetch_usage",
+                               return_value=agy.parse_usage(_sample_usage(now), now=now)):
+            body = agy.payload(now=now)
+        self.assertEqual(len(body["accounts"]), 1)
+        acct = body["accounts"][0]
+        self.assertEqual(acct["email"], "a@x.com")
+        self.assertTrue(acct["active"])
+        self.assertEqual(acct["status"], "ok")
+        self.assertEqual(acct["metrics"][0]["key"], "gemini:5h")
+        self.assertAlmostEqual(acct["metrics"][0]["pct"], 10.4, places=1)
+        self.assertTrue(acct["metrics"][0]["resetsAt"].endswith("Z"))
+
+
+class TestAgyLayout(unittest.TestCase):
+    def test_agy_tab_renders_and_card_has_no_switch_hit(self):
+        now = datetime(2026, 12, 12, 5, 0, tzinfo=timezone.utc)
+        snap = model.Snapshot(
+            accounts=[model.Account(number=1, email="c@x.com", active=True)],
+            agy=[model.Account(
+                number=1, email="g@x.com", active=False, ok=False,
+                status="signed_out", provider="agy", metrics=[
+                    model.Metric(key="gemini:5h", label="Gemini 5h",
+                                 short="G 5h", pct=20.0,
+                                 resets_at="2026-12-12T08:00:00Z")])],
+        )
+        layout = popover_layout.build(snap, provider="agy", now=now)
+        hit_names = {h.name for h in layout.hits}
+        self.assertIn("tab:claude", hit_names)
+        self.assertIn("tab:agy", hit_names)
+        self.assertFalse(any(n.startswith("switch:") for n in hit_names))
+        self.assertIn("card:agy:g@x.com", hit_names)
+
+
+@unittest.skipIf(os.name == "nt", "POSIX mock script test")
+class TestAgyCli(_AgyEnv):
+    def test_agy_json_cli_end_to_end(self):
+        now = datetime.now(timezone.utc)
+        usage_json = _sample_usage(now)
+        mock_agy = Path(self.tmp.name) / "mock-agy"
+        mock_agy.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "login" ]; then\n'
+            '  echo "Signed in as mock@example.com (Google OAuth)."\n'
+            "  exit 0\n"
+            "fi\n"
+            'if [ "$1" = "usage" ]; then\n'
+            f"  printf '%s\\n' '{usage_json}'\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 1\n",
+            encoding="utf-8")
+        mock_agy.chmod(mock_agy.stat().st_mode | stat.S_IXUSR)
+        env = dict(os.environ, SMARTBAR_AGY_BIN=str(mock_agy))
+        proc = subprocess.run(
+            [sys.executable, str(REPO / "bin" / "ai-smartbar"),
+             "--agy", "--json"],
+            capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        body = json.loads(proc.stdout)
+        self.assertEqual(body["accounts"][0]["email"], "mock@example.com")
+        self.assertEqual(len(body["accounts"][0]["metrics"]), 4)
+
+
+class TestAgyParity(unittest.TestCase):
+    """Pin the AGY decisions that exist in both languages."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not SWIFT_DIR.exists():
+            raise unittest.SkipTest("macos-swift/ is not in this checkout")
+        cls.status = (SWIFT_DIR / "AgyStatus.swift").read_text(encoding="utf-8")
+        cls.card = (SWIFT_DIR / "AccountCardView.swift").read_text(encoding="utf-8")
+        cls.all_swift = "".join(
+            p.read_text(encoding="utf-8") for p in sorted(SWIFT_DIR.glob("*.swift")))
+
+    def test_swift_maps_nothing(self):
+        for marker in ("remaining_fraction", "gemini-weekly", "3p-weekly",
+                       "SMARTBAR_AGY", "Signed in as"):
+            self.assertNotIn(marker, self.all_swift,
+                             f"agy policy leaked into Swift: {marker}")
+
+    def test_swift_refresh_cadence_is_pinned(self):
+        self.assertIn("refreshInterval: TimeInterval = 180", self.status)
+
+    def test_swift_card_guards_cross_provider_lookups(self):
+        self.assertIn('account.provider == "claude" ? claudeDevices : 0', self.card)
+        self.assertIn('account.provider == "claude" ? claudePlan : account.plan', self.card)
+
+    def test_every_python_ui_stamps_agy_accounts_through_the_controller(self):
+        ctrl = (REPO / "smartbar/core/tray_controller.py").read_text(encoding="utf-8")
+        self.assertIn("agy.accounts", ctrl)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main()

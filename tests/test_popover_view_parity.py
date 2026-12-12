@@ -64,7 +64,7 @@ class TestCardGapParity(SwiftPresent):
         """
         found = re.findall(r"let cards = VStack\(spacing: ([\d.]+)\)",
                            _read(POPOVER_SOURCE))
-        self.assertEqual(len(found), 2,
+        self.assertEqual(len(found), 3,
                          "expected one card list per provider")
         for spacing in found:
             self.assertEqual(float(spacing), theme.CARD_GAP)

@@ -224,6 +224,8 @@ EOF
 | `SMARTBAR_RED` | 90 | Turn dark red + notify at or above this % used |
 | `SMARTBAR_PLANS` | on | `off` hides subscription badges |
 | `SMARTBAR_OPENAI` | on | `off` hides the ChatGPT/Codex tab |
+| `SMARTBAR_AGY` | on | `off` hides the Antigravity CLI (AGY) tab |
+| `SMARTBAR_AGY_INTERVAL` | 180 | Minimum seconds between background `agy` polls (min 30) |
 | `SMARTBAR_SYSMON` | on | `off` hides the System tab |
 | `SMARTBAR_SYSMON_AUTOKILL` | off | `on` auto-kills junk orphans after 5 min |
 | `SMARTBAR_UPDATE` | on | `off` disables self-updating |
@@ -233,6 +235,7 @@ EOF
 | `SMARTBAR_CSWAP` | – | Path override for cswap binary |
 | `SMARTBAR_CLAUDE` | – | Path override for claude CLI |
 | `SMARTBAR_CODEX_HOME` | ~/.codex | Where Codex CLI keeps its files |
+| `SMARTBAR_AGY_BIN` | – | Path override for `agy` CLI binary |
 
 ### Settings that survive an update
 

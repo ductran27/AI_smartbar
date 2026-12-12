@@ -120,7 +120,7 @@ LEFTOVER_RULES = [
 # @anthropic-ai/claude-code/cli.js or @openai/codex/…). Missing the npm
 # shape made those sessions killable Busy rows.
 _SESSION_EXE = re.compile(
-    r"(^|/)(claude|codex)$"
+    r"(^|/)(claude|codex|agy)$"
     r"|@anthropic-ai/claude-code/"
     r"|@openai/codex(/|\s|$)")
 # The bar's own processes (the app, the launcher, the sampler it spawns) —

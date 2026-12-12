@@ -69,6 +69,22 @@ def demo_snapshot():
         model.Account(number=2, email="former@openai.example", ok=False,
                       provider="openai", status="signed_out", metrics=[]),
     ]
+    snapshot.agy = [
+        model.Account(number=1, email="you@agy.example", active=True,
+                      provider="agy", metrics=[
+                          model.Metric(key="gemini:5h", label="Gemini 5h",
+                                       short="G 5h", pct=10.4,
+                                       resets_at=resets_in(minutes=29)),
+                          model.Metric(key="gemini:7d", label="Gemini 7d",
+                                       short="G 7d", pct=60.6,
+                                       resets_at=resets_in(hours=16, minutes=45)),
+                          model.Metric(key="3p:5h", label="3P 5h",
+                                       short="3P 5h", pct=0.0,
+                                       resets_at=resets_in(hours=5)),
+                          model.Metric(key="3p:7d", label="3P 7d",
+                                       short="3P 7d", pct=0.0,
+                                       resets_at=resets_in(days=7))]),
+    ]
     return snapshot
 
 
@@ -159,6 +175,11 @@ def render(path: str = "", *, scale: float = 2.0, demo: bool = False,
             try:
                 from smartbar.core import codex
                 snapshot.openai = codex.accounts()
+            except Exception:             # the preview must never crash
+                pass
+            try:
+                from smartbar.core import agy
+                snapshot.agy = agy.accounts()
             except Exception:             # the preview must never crash
                 pass
     pending, blocked = _pending()

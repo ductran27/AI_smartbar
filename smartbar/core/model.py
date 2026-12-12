@@ -128,8 +128,8 @@ class Account:
     # core/plan.apply_plans from local label files; "" means unknown tier
     # and renders no badge.
     plan: str = ""
-    # "claude" (cswap slots) or "openai" (core/codex.py). Cards branch on
-    # it — an OpenAI account has no switch button.
+    # "claude" (cswap slots), "openai" (core/codex.py), or "agy" (core/agy.py).
+    # Cards branch on it — non-Claude accounts have no switch button.
     provider: str = "claude"
     # cswap's usageFetchedAt for THIS account: when its usage was actually
     # measured at the API. Per-account on purpose — cswap refreshes each
@@ -150,12 +150,13 @@ class Snapshot:
     # Account.fetched_at, and anything gating on age must read that instead.
     fetched_at: str = ""
     schema_warning: str = ""
-    # OpenAI/ChatGPT accounts ride a SEPARATE list, never merged into
-    # `accounts`: the same address can be both a Claude and a ChatGPT
-    # account, and a merged list would let plan/presence stamping bleed
-    # across providers and a second active=True upend active_account,
-    # registration, best_switch and the icon. UIs compose the tabs.
+    # OpenAI/ChatGPT and AGY accounts ride SEPARATE lists, never merged into
+    # `accounts`: the same address can be a Claude, ChatGPT, and AGY account,
+    # and a merged list would let plan/presence stamping bleed across providers
+    # and a second active=True upend active_account, registration, best_switch
+    # and the icon. UIs compose the tabs.
     openai: list = field(default_factory=list)
+    agy: list = field(default_factory=list)
 
     @property
     def active_account(self):
@@ -186,24 +187,23 @@ def color(pct: float) -> str:
     return "green"
 
 
-# "<n>h" / "<n>d" — cswap's own 5h/7d buckets and every window key
-# core/codex.py._window_key can emit (it derives the very same shape from
-# window_minutes, not just the two literals Claude Code happens to use), so
-# one regex covers both providers instead of a table that would drift the
-# moment Codex reports a window neither of us hardcoded.
-_WINDOW_KEY = re.compile(r"(\d+)([hd])")
+# "<n>h" / "<n>d" — cswap's own 5h/7d buckets, every window key
+# core/codex.py._window_key can emit, and group-prefixed AGY windows like
+# "gemini:5h" / "3p:7d". One regex covers every provider instead of a table
+# that would drift the moment a provider reports a new window or group.
+_WINDOW_KEY = re.compile(r"(?:[a-z0-9_-]+:)?(\d+)([hd])")
 
 
 def window_seconds(key: str) -> float | None:
     """Length of the reset window a metric KEY names, in seconds, or None.
 
-    Only "<n>h"/"<n>d" keys (Claude Code's "5h"/"7d", and whatever shape
-    core/codex.py._window_key emits for a Codex rate-limit window — it
-    follows this exact pattern) have a stated length. "spend" and every
-    "scoped:<Name>" per-model bucket carry a reset TIME (resets_at) but no
-    window LENGTH cswap tells us — there is no "the Fable bucket is N days
-    wide" number anywhere in the payload — so they get None here rather
-    than a guessed length pace_fraction() could silently be wrong about.
+    Only "<n>h"/"<n>d" keys (Claude Code's "5h"/"7d", Codex's rate-limit
+    windows, and AGY's group-prefixed "<group>:<n>h"/"<group>:<n>d" buckets)
+    have a stated length. "spend" and every "scoped:<Name>" per-model bucket
+    carry a reset TIME (resets_at) but no window LENGTH cswap tells us —
+    there is no "the Fable bucket is N days wide" number anywhere in the
+    payload — so they get None here rather than a guessed length
+    pace_fraction() could silently be wrong about.
     """
     match = _WINDOW_KEY.fullmatch(key)
     if not match:
@@ -302,6 +302,7 @@ def pill_states(account):
 
 
 OPENAI_IDLE_TEXT = "No Codex usage since this sign-in yet"
+AGY_IDLE_TEXT = "No AGY usage data yet"
 
 
 def state_text(account) -> str:
@@ -314,6 +315,8 @@ def state_text(account) -> str:
         # account's) traffic, so say why the card is empty.
         if account.provider == "openai":
             return OPENAI_IDLE_TEXT
+        if account.provider == "agy":
+            return AGY_IDLE_TEXT
         return "No usage data"
     if account.status == "signed_out" and not account.metrics:
         # Every window it had has reset (or it never used Codex here), so

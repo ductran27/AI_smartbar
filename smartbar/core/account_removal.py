@@ -10,13 +10,16 @@ exactly once:
 - ``openai:<email>`` — the remembered card is dropped from smartbar's own
   registry; nothing under the codex home is touched, and signing in with
   Codex brings the card back.
+- ``agy:<email>`` — the remembered card is dropped from smartbar's own
+  registry; nothing under agy's state is touched, and signing in with agy
+  brings the card back.
 
 Results come back as ``(ok, error)`` rather than raises because both the
 CLI and the trays want a displayable answer, never a traceback.
 """
 from __future__ import annotations
 
-from smartbar.core import codex, cswap
+from smartbar.core import agy, codex, cswap
 
 
 def remove(spec: str) -> tuple:
@@ -38,9 +41,13 @@ def remove(spec: str) -> tuple:
             if not identifier:
                 return False, "openai removal wants an email"
             codex.remove_account(identifier)
+        elif provider == "agy":
+            if not identifier:
+                return False, "agy removal wants an email"
+            agy.remove_account(identifier)
         else:
             return False, (f"unknown provider {provider!r} "
-                           "(want claude:<slot> or openai:<email>)")
+                           "(want claude:<slot>, openai:<email> or agy:<email>)")
     except (cswap.CswapError, ValueError, OSError) as exc:
         return False, str(exc)
     return True, ""

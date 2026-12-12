@@ -13,7 +13,7 @@ from smartbar import __version__  # noqa: E402
 
 def once() -> int:
     from smartbar import presence_client
-    from smartbar.core import codex, cswap, model, presence
+    from smartbar.core import agy, codex, cswap, model, presence
     try:
         snap = cswap.fetch()
     except cswap.CswapError as exc:
@@ -27,6 +27,7 @@ def once() -> int:
     # Read-only: no beat, so a diagnostic never announces this device.
     presence.apply_counts(snap, presence_client.counts())
     snap.openai = codex.accounts()
+    snap.agy = agy.accounts(fresh=True)
     account = snap.active_account
     m = model.worst(account)
     icon = "?" if m is None else f"{model.icon_text(account)} ({model.color(m.pct)})"
@@ -37,6 +38,10 @@ def once() -> int:
     if snap.openai:
         print("openai:")
         for acct in snap.openai:
+            print(model.menu_row(acct))
+    if snap.agy:
+        print("agy:")
+        for acct in snap.agy:
             print(model.menu_row(acct))
     return 0
 
@@ -256,7 +261,7 @@ def main() -> int:
                         help="with --preview-popover: which appearance to "
                              "render (the panel follows the system's at run "
                              "time; this is how the other one gets reviewed)")
-    parser.add_argument("--provider", choices=("claude", "openai", "system"),
+    parser.add_argument("--provider", choices=("claude", "openai", "agy", "system"),
                         default="",
                         help="with --preview-popover --demo: which tab to "
                              "render (default: auto-resolve to Claude)")
@@ -284,12 +289,17 @@ def main() -> int:
                         help="print the OpenAI/ChatGPT accounts as JSON "
                              "(the macOS app's data source; output is "
                              "always JSON, --json is accepted for symmetry)")
+    parser.add_argument("--agy", action="store_true",
+                        help="print the Antigravity CLI (agy) accounts as JSON "
+                             "(the macOS app's data source; output is "
+                             "always JSON, --json is accepted for symmetry)")
     parser.add_argument("--remove-account", metavar="PROVIDER:ID",
                         help="remove an account and print a JSON result: "
                              "claude:<slot> deletes the claude-swap slot "
                              "(stored credential backup included), "
-                             "openai:<email> forgets the remembered ChatGPT "
-                             "card. The active account is always refused")
+                             "openai:<email> / agy:<email> forgets the "
+                             "remembered card. The active account is always "
+                             "refused")
     parser.add_argument("--presence-status", action="store_true",
                         help="name the devices behind the counts, and say "
                              "whether this one is visible to them")
@@ -378,6 +388,10 @@ def main() -> int:
     if args.openai:
         from smartbar.core import codex
         print(json.dumps(codex.payload()))
+        return 0
+    if args.agy:
+        from smartbar.core import agy
+        print(json.dumps(agy.payload()))
         return 0
     if args.remove_account is not None:
         from smartbar.core import account_removal

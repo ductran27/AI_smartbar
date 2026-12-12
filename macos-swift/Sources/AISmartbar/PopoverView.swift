@@ -20,6 +20,7 @@ struct PopoverView: View {
     @EnvironmentObject private var store: UsageStore
     @EnvironmentObject private var updates: UpdateStatus
     @EnvironmentObject private var openai: OpenAIStatus
+    @EnvironmentObject private var agy: AgyStatus
     @EnvironmentObject private var system: SystemStatus
     @EnvironmentObject private var presence: PresenceStatus
     @EnvironmentObject private var plans: PlanStatus
@@ -64,7 +65,8 @@ struct PopoverView: View {
                     // the loading/error/onboarding lines render above the vitals.
                     if store.snapshot == nil {
                         loadingOrError
-                    } else if !hasClaudeAccounts && openai.accounts.isEmpty {
+                    } else if !hasClaudeAccounts && openai.accounts.isEmpty
+                                && agy.accounts.isEmpty {
                         Label("No accounts yet — sign in to Claude Code and it will be registered automatically",
                               systemImage: "person.crop.circle.badge.plus")
                             .font(.system(size: 12.5))
@@ -76,6 +78,8 @@ struct PopoverView: View {
                     }
                 } else if selectedProvider == "openai" {
                     openAIList
+                } else if selectedProvider == "agy" {
+                    agyList
                 } else if let snapshot = store.snapshot {
                     if snapshot.activeAccount == nil {
                         Label(snapshot.accounts.isEmpty
@@ -113,6 +117,7 @@ struct PopoverView: View {
             // A fetch from a moment ago is fresh enough: re-opening the
             // panel repeatedly spawned a helper process per open.
             openai.refresh(ifOlderThan: 30)
+            agy.refresh(ifOlderThan: 30)
             system.refresh(ifOlderThan: 30)
         }
         // Errors are about the last thing the user did; a fresh open
@@ -120,6 +125,7 @@ struct PopoverView: View {
         .onDisappear {
             store.clearActionErrors()
             if openai.removeError != nil { openai.removeError = nil }
+            if agy.removeError != nil { agy.removeError = nil }
             if system.actionError != nil { system.actionError = nil }
         }
     }
@@ -127,6 +133,7 @@ struct PopoverView: View {
     private var actionError: String? {
         switch selectedProvider {
         case "openai": return openai.removeError
+        case "agy": return agy.removeError
         case "system": return system.actionError
         default: return store.switchError ?? store.removeError
         }
@@ -141,9 +148,11 @@ struct PopoverView: View {
             claudeDevices: presence.counts[account.identity] ?? 0,
             switching: store.switchInFlight,
             onSwitch: { [store] in store.switchTo(account.number) },
-            onRemove: { [store, openai] in
+            onRemove: { [store, openai, agy] in
                 if account.provider == "openai" {
                     openai.remove(account.email)
+                } else if account.provider == "agy" {
+                    agy.remove(account.email)
                 } else {
                     store.removeAccount(account.number)
                 }
@@ -164,6 +173,7 @@ struct PopoverView: View {
         var tabs: [String] = []
         if hasClaudeAccounts { tabs.append("claude") }
         if !openai.accounts.isEmpty { tabs.append("openai") }
+        if !agy.accounts.isEmpty { tabs.append("agy") }
         if system.payload != nil { tabs.append("system") }
         return tabs
     }
@@ -198,6 +208,7 @@ struct PopoverView: View {
     private func tabTitle(for id: String) -> String {
         switch id {
         case "openai": return "OpenAI"
+        case "agy": return "AGY"
         case "system":
             // Show a count while leftovers are burning; calm = a plain
             // "System". The payload's own count covers the FULL junk set,
@@ -231,9 +242,10 @@ struct PopoverView: View {
                 Text(title)
                     .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
             .foregroundStyle(color)
-            .padding(.horizontal, 10.5)
+            .padding(.horizontal, 6)
             .padding(.vertical, 5)
             .frame(maxWidth: .infinity)
             .background(Capsule()
@@ -270,6 +282,18 @@ struct PopoverView: View {
             }
         }
         return ScrollingCardList(count: openai.accounts.count,
+                                 scrollsPast: Self.listScrollsPast,
+                                 maxHeight: Self.listMaxHeight) { cards }
+    }
+
+    private var agyList: some View {
+        let cards = VStack(spacing: 9) {
+            ForEach(agy.accounts, id: \.email) { account in
+                card(account)
+                    .cardListAnchor(account.email)
+            }
+        }
+        return ScrollingCardList(count: agy.accounts.count,
                                  scrollsPast: Self.listScrollsPast,
                                  maxHeight: Self.listMaxHeight) { cards }
     }
@@ -394,6 +418,7 @@ struct PopoverView: View {
                 Button {
                     store.refresh(force: true)
                     openai.refresh()
+                    agy.refresh()
                 } label: {
                     headerIcon("arrow.clockwise.circle")
                 }

@@ -523,8 +523,8 @@ class Glyph:
     rather than typeset. `kind` is one of: "refresh", "close", "power",
     "quit" (the header's Quit button — the same power-ring shape as
     "power", under its own name because its Hit is also named "quit"),
-    "claude", "openai", "system" (the provider marks beside a tab's label;
-    "system" is a pulse line for the System tab), "pause" (the footer's
+    "claude", "openai", "agy", "system" (the provider marks beside a tab's
+    label; "system" is a pulse line for the System tab), "pause" (the footer's
     "update held") and "warn" (a blocked account's state line).
     """
     kind: str

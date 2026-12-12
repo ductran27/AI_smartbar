@@ -33,6 +33,7 @@ struct ProviderMark: View {
     private func strokedPath(size: CGFloat) -> Path {
         switch kind {
         case "openai": return openAIPath(size: size)
+        case "agy": return agyArchPath(size: size)
         case "system": return systemPath(size: size)
         case "warn": return warnOutlinePath(size: size)
         default: return Path()
@@ -61,6 +62,7 @@ struct ProviderMark: View {
     private func filledPath(size: CGFloat) -> Path {
         switch kind {
         case "claude": return claudePath(size: size)
+        case "agy": return agyOrbPath(size: size)
         case "warn": return warnDotPath(size: size)
         default: return Path()
         }
@@ -139,6 +141,31 @@ struct ProviderMark: View {
         }
         path.closeSubpath()
         return path
+    }
+
+    // MARK: - agy — Antigravity's lifted-A arch over a floating orb
+    // (mirror of popover_draw._draw_agy).
+
+    private func agyArchPath(size: CGFloat) -> Path {
+        var path = Path()
+        let cx = size / 2, cy = size / 2
+        path.move(to: CGPoint(x: cx - size * 0.36, y: cy + size * 0.38))
+        path.addCurve(
+            to: CGPoint(x: cx, y: cy - size * 0.40),
+            control1: CGPoint(x: cx - size * 0.18, y: cy - size * 0.02),
+            control2: CGPoint(x: cx - size * 0.07, y: cy - size * 0.40))
+        path.addCurve(
+            to: CGPoint(x: cx + size * 0.36, y: cy + size * 0.38),
+            control1: CGPoint(x: cx + size * 0.07, y: cy - size * 0.40),
+            control2: CGPoint(x: cx + size * 0.18, y: cy - size * 0.02))
+        return path
+    }
+
+    private func agyOrbPath(size: CGFloat) -> Path {
+        let cx = size / 2, cy = size / 2
+        let r = size * 0.11
+        return Path(ellipseIn: CGRect(x: cx - r, y: cy + size * 0.18 - r,
+                                      width: r * 2, height: r * 2))
     }
 
     // MARK: - warn — a stroked triangle with a vertical stem, plus a

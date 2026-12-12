@@ -34,7 +34,7 @@ CARD_SOURCE = os.path.join(SWIFT_DIR, "AccountCardView.swift")
 # these until the metric row's countdown became words ("resets in 1h 37m"),
 # which say what a clock glyph beside them would only repeat. "pause" is
 # drawn on the Python side only: macOS's footer uses an SF Symbol there.
-NEW_KINDS = {"claude", "openai", "warn"}
+NEW_KINDS = {"claude", "openai", "agy", "warn"}
 
 
 def _read(path: str) -> str:

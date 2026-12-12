@@ -39,15 +39,15 @@ struct AccountCardView: View, Equatable {
         "\(account.provider):\(account.number):\(account.email)"
     }
 
-    /// Same address, different provider: duc@… can be a Claude AND a
-    /// ChatGPT account, so an OpenAI card must not borrow the Claude
-    /// device count (pinned by TestOpenAIParity).
+    /// Same address, different provider: duc@… can be a Claude, ChatGPT, and
+    /// AGY account, so non-Claude cards must not borrow the Claude device
+    /// count or plan badge (pinned by TestOpenAIParity / TestAgyParity).
     private var devices: Int {
-        account.provider == "openai" ? 0 : claudeDevices
+        account.provider == "claude" ? claudeDevices : 0
     }
 
     private var accountPlan: String {
-        account.provider == "openai" ? account.plan : claudePlan
+        account.provider == "claude" ? claudePlan : account.plan
     }
 
     /// The actions are closures over long-lived stores, so only the data
@@ -116,10 +116,10 @@ struct AccountCardView: View, Equatable {
         return extra.isEmpty ? account.email : "\(account.email)\n\(extra)"
     }
 
-    /// OpenAI cards say when their numbers were measured (they move only
-    /// while Codex is actually used); Claude cards keep the device story.
+    /// Non-Claude cards say when their numbers were measured; Claude cards
+    /// keep the device story.
     private var headerHelp: String {
-        if account.provider == "openai" {
+        if account.provider == "openai" || account.provider == "agy" {
             guard let measured = account.fetchedAt else { return "" }
             return "Usage measured "
                 + measured.formatted(date: .abbreviated, time: .shortened)
@@ -275,8 +275,8 @@ struct AccountCardView: View, Equatable {
                     .padding(.vertical, 4)
                     .background(Capsule()
                         .fill(Status.green.color(in: colorScheme)))
-            } else if account.provider == "openai" {
-                // Read-only card: no switcher exists for ChatGPT logins.
+            } else if account.provider != "claude" {
+                // Read-only card: no switcher exists for Codex or agy logins.
                 EmptyView()
             } else {
                 Button("Make Active") { onSwitch() }
@@ -318,14 +318,23 @@ struct AccountCardView: View, Equatable {
                 // palette's own value and the claim is true.
                 .tint(palette.danger)
                 .controlSize(.small)
-                .help(account.provider == "openai"
-                      ? "Forget this card (labels and last numbers). Signing in with Codex brings it back"
-                      : "Deletes claude-swap's stored credential backup for slot \(account.number). Signing in as this account re-registers it")
+                .help(removeConfirmHelp)
                 .accessibilityLabel("Confirm removing \(account.email)")
                 Button("Keep") { confirmToken = nil }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
+        }
+    }
+
+    private var removeConfirmHelp: String {
+        switch account.provider {
+        case "openai":
+            return "Forget this card (labels and last numbers). Signing in with Codex brings it back"
+        case "agy":
+            return "Forget this card (labels and last numbers). Signing in with agy brings it back"
+        default:
+            return "Deletes claude-swap's stored credential backup for slot \(account.number). Signing in as this account re-registers it"
         }
     }
 

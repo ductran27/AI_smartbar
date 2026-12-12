@@ -57,6 +57,7 @@ run_case() {
     SMARTBAR_INTERVAL=2 \
     SMARTBAR_PRESENCE=off SMARTBAR_CACHE_DIR="$state/cache" \
     SMARTBAR_OPENAI=off \
+    SMARTBAR_AGY=off \
     SMARTBAR_SYSMON=off \
     "$BIN" >/dev/null 2>&1 &
   pid=$!

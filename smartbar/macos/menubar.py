@@ -260,6 +260,12 @@ class SmartBarApp(rumps.App):
                 for acct in c.snapshot.openai:
                     # Read-only: no switcher exists for ChatGPT logins.
                     items.append(rumps.MenuItem(model.menu_row(acct)))
+            if getattr(c.snapshot, "agy", None):
+                items.append(None)
+                items.append(rumps.MenuItem("AGY"))
+                for acct in c.snapshot.agy:
+                    # Read-only: no switcher exists for agy logins.
+                    items.append(rumps.MenuItem(model.menu_row(acct)))
         items.append(None)  # separator
         if c.update_pending:
             items.append(rumps.MenuItem(f"⬆ Update to {c.update_pending}",

@@ -326,6 +326,23 @@ def _draw_openai(ctx, glyph) -> None:
     ctx.stroke()
 
 
+def _draw_agy(ctx, glyph) -> None:
+    """Antigravity's lifted-A arch over a floating orb — stroked arch plus
+    filled orb, matching ProviderMark.swift's agyArchPath / agyOrbPath."""
+    s = glyph.size
+    cx, cy = glyph.cx, glyph.cy
+    ctx.move_to(cx - s * 0.36, cy + s * 0.38)
+    ctx.curve_to(cx - s * 0.18, cy - s * 0.02,
+                 cx - s * 0.07, cy - s * 0.40,
+                 cx, cy - s * 0.40)
+    ctx.curve_to(cx + s * 0.07, cy - s * 0.40,
+                 cx + s * 0.18, cy - s * 0.02,
+                 cx + s * 0.36, cy + s * 0.38)
+    ctx.stroke()
+    ctx.arc(cx, cy + s * 0.18, s * 0.11, 0, TAU)
+    ctx.fill()
+
+
 def _draw_system(ctx, glyph) -> None:
     """A pulse line — the System tab's mark. A flat baseline with one spike,
     reading as an activity/heartbeat trace, which is what the tab shows: how
@@ -385,6 +402,7 @@ _GLYPH_DRAWERS = {
                            # "power" under its own name (see t.Glyph).
     "claude": _draw_claude,
     "openai": _draw_openai,
+    "agy": _draw_agy,
     "system": _draw_system,
     "pause": _draw_pause,
     "warn": _draw_warn,

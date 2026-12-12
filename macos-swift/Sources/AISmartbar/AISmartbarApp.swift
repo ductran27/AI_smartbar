@@ -16,6 +16,7 @@ struct AISmartbarApp: App {
     @StateObject private var updates = UpdateStatus()
     private let plans = PlanStatus()
     private let openai = OpenAIStatus()
+    private let agy = AgyStatus()
     private let system = SystemStatus()
 
     // Optional menu-bar text label — off by default (see AppOptionsMenu's
@@ -32,6 +33,7 @@ struct AISmartbarApp: App {
                 .environmentObject(store.presence)
                 .environmentObject(plans)
                 .environmentObject(openai)
+                .environmentObject(agy)
                 .environmentObject(system)
         } label: {
             // A waiting release badges the icon itself, so a device announces

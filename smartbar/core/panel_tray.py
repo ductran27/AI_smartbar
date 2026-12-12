@@ -153,6 +153,10 @@ class PanelTray:
                 # Read-only rows: no switcher exists for ChatGPT logins.
                 rows += [SEPARATOR, MenuRow("OpenAI")]
                 rows += [MenuRow(model.menu_row(a)) for a in c.snapshot.openai]
+            if getattr(c.snapshot, "agy", None):
+                # Read-only rows: no switcher exists for agy logins.
+                rows += [SEPARATOR, MenuRow("AGY")]
+                rows += [MenuRow(model.menu_row(a)) for a in c.snapshot.agy]
         rows.append(SEPARATOR)
         if c.update_pending:
             rows.append(MenuRow(f"⬆ Update to {c.update_pending}",

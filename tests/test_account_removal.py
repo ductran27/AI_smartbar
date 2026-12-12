@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from smartbar.core import account_removal, codex, cswap
+from smartbar.core import account_removal, agy, codex, cswap
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -33,6 +33,12 @@ class TestDispatcher(unittest.TestCase):
         self.assertEqual((ok, error), (True, ""))
         removed.assert_called_once_with("a@x.com")
 
+    def test_agy_spec_routes_to_agy_by_email(self):
+        with mock.patch.object(agy, "remove_account") as removed:
+            ok, error = account_removal.remove("agy:a@x.com")
+        self.assertEqual((ok, error), (True, ""))
+        removed.assert_called_once_with("a@x.com")
+
     def test_unknown_provider_is_refused(self):
         ok, error = account_removal.remove("gemini:a@x.com")
         self.assertFalse(ok)
@@ -47,6 +53,10 @@ class TestDispatcher(unittest.TestCase):
 
     def test_empty_openai_identifier_is_refused(self):
         ok, error = account_removal.remove("openai:")
+        self.assertFalse(ok)
+
+    def test_empty_agy_identifier_is_refused(self):
+        ok, error = account_removal.remove("agy:")
         self.assertFalse(ok)
 
     def test_provider_errors_come_back_as_text_not_raises(self):

@@ -227,8 +227,9 @@ class TestPaceFractionParity(SwiftPresent):
                                         else hour_seconds)
 
     def test_every_key_model_py_recognises_matches_the_swift_regex_too(self):
-        for key in ("5h", "7d", "3d", "2h", "24h", "10d", "spend",
-                   "scoped:Fable", "", "weekly"):
+        for key in ("5h", "7d", "3d", "2h", "24h", "10d",
+                    "gemini:5h", "gemini:7d", "3p:5h", "3p:7d",
+                    "spend", "scoped:Fable", "", "weekly"):
             with self.subTest(key=key):
                 self.assertEqual(
                     self._swift_window_seconds(key), model.window_seconds(key),

@@ -40,7 +40,7 @@ import threading
 import time
 
 from smartbar import presence_client, sysmon_runner
-from smartbar.core import codex, cswap, model, plan, portable, presence, sysmon
+from smartbar.core import agy, codex, cswap, model, plan, portable, presence, sysmon
 from smartbar.core import update as update_core
 from smartbar.core.alerts import Alert, AlertManager
 from smartbar.core.recapture import RecapturePolicy
@@ -299,9 +299,9 @@ class TrayController:
     def _decorate(snap) -> None:
         """Stamp device counts and plan badges onto the accounts (the menu
         rows and the panel name accounts through model.account_label) and
-        read the ChatGPT accounts onto the snapshot's separate list. All
-        file reads — the Codex rollout scan alone froze the UI thread ~76 ms
-        cold — so it runs on the fetch worker. A failure here must never
+        read the ChatGPT/AGY accounts onto the snapshot's separate lists. All
+        I/O runs on the fetch worker; AGY is TTL-cached so routine 60s ticks
+        do not re-run `agy usage` every minute. A failure here must never
         cost the Claude rows: logged and skipped."""
         try:
             presence.apply_counts(snap, presence_client.counts())
@@ -309,6 +309,10 @@ class TrayController:
             snap.openai = codex.accounts()
         except Exception:
             log.exception("could not add device counts, plans or ChatGPT accounts")
+        try:
+            snap.agy = agy.accounts()
+        except Exception:
+            log.exception("could not add AGY accounts")
 
     def _apply_snapshot(self, snap, generation: int) -> None:
         """Runs on the UI thread — reached only via host.call_on_ui_thread
@@ -470,6 +474,9 @@ class TrayController:
                 self.snapshot.accounts = [
                     a for a in self.snapshot.accounts
                     if str(a.number) != ident]
+            elif provider == "agy":
+                self.snapshot.agy = [
+                    a for a in self.snapshot.agy if a.email != ident]
             else:
                 self.snapshot.openai = [
                     a for a in self.snapshot.openai if a.email != ident]
@@ -478,6 +485,8 @@ class TrayController:
             try:
                 if provider == "claude":
                     cswap.remove_account(int(ident))
+                elif provider == "agy":
+                    agy.remove_account(ident)
                 else:
                     codex.remove_account(ident)
             except Exception as exc:      # any failure must reach the user
