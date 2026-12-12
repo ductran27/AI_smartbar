@@ -53,7 +53,7 @@ final class UsageStore: ObservableObject {
     private static let healCooldown: TimeInterval = 120
 
     private var wakeObserver: NSObjectProtocol?
-    private var activationObserver: NSObjectProtocol?
+    private(set) var isBackgroundMode = false
 
     /// Base cadence: 60s harvests cswap's poll plans the moment they come
     /// due (incl. the 60s urgent cadence near the limit); the store still
@@ -115,18 +115,11 @@ final class UsageStore: ObservableObject {
         }
         clock.tolerance = 5
         self.clock = clock
-        // The moments the display is most likely stale: the Mac just woke,
-        // or the user just opened the popover (the app becomes active).
+        // Refresh after wake when data is likely stale. Popover-open refresh
+        // is driven per visible tab by PopoverView so opening onto Gemini or
+        // OpenAI doesn't spawn an unneeded cswap subprocess.
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.trackingEnabled else { return }
-                self.refresh()
-            }
-        }
-        activationObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.trackingEnabled else { return }
@@ -165,8 +158,15 @@ final class UsageStore: ObservableObject {
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
         }
-        if let activationObserver {
-            NotificationCenter.default.removeObserver(activationObserver)
+    }
+
+    /// Relax background polling when another provider drives the menu bar;
+    /// switching to the Claude tab still refreshes lazily via `ifOlderThan`.
+    func setBackgroundMode(_ background: Bool) {
+        guard background != isBackgroundMode else { return }
+        isBackgroundMode = background
+        if trackingEnabled {
+            rescheduleTimer(interval: desiredInterval())
         }
     }
 
@@ -184,17 +184,24 @@ final class UsageStore: ObservableObject {
     /// Fast cadence whenever staleness would hurt: no data yet, the last
     /// fetch failed, or the active account is close to a limit (cswap runs
     /// urgent 60s poll plans there and we want to harvest them on time).
+    /// When another provider drives the status bar, relax background polling
+    /// so hidden tabs don't keep spawning Python every 1-3 minutes.
     private func desiredInterval() -> TimeInterval {
         guard consecutiveFailures == 0, let snap = snapshot else { return baseInterval }
         guard let active = snap.activeAccount, active.ok else { return baseInterval }
+        if isBackgroundMode {
+            return max(idleInterval, 300)
+        }
         return active.worstPct >= 80 ? baseInterval : idleInterval
     }
 
-    /// Triggers stack (timer, wake, activation, popover open): a short
-    /// throttle dedupes them; `force` (manual button, post-switch) bypasses.
-    func refresh(force: Bool = false) {
+    /// Triggers stack (timer, wake, popover open): a short throttle dedupes
+    /// them; `ifOlderThan` skips popover-open spawns when a fetch just ran;
+    /// `force` (manual button, post-switch) bypasses both.
+    func refresh(force: Bool = false, ifOlderThan maxAge: TimeInterval = 0) {
         guard trackingEnabled, !isRefreshing else { return }
-        if !force, let last = lastAttempt, Date().timeIntervalSince(last) < 3 {
+        let minAge = max(3, maxAge)
+        if !force, let last = lastAttempt, Date().timeIntervalSince(last) < minAge {
             return
         }
         lastAttempt = Date()

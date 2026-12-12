@@ -70,10 +70,12 @@ struct SystemView: View {
             vitalRow(label: "60 min", caption: payload.history.peakText,
                      value: "\(payload.history.lastPct)%") {
                 TrendChart(values: payload.history.pct)
+                    .equatable()
             }
             vitalRow(label: "MEM", caption: payload.mem.caption,
                      value: "\(Int(payload.mem.pct.rounded()))%") {
                 TrendChart(values: payload.mem.history.pct)
+                    .equatable()
             }
         }
     }
@@ -289,9 +291,13 @@ struct SystemView: View {
 ///
 /// Geometry mirrors popover_theme: SYS_HIST_H 34, SYS_AREA_RADIUS 3,
 /// SYS_AREA_LINE 1.5, SYS_AREA_FILL_ALPHA 0.32.
-struct TrendChart: View {
+struct TrendChart: View, Equatable {
     let values: [Int?]
     @Environment(\.colorScheme) private var colorScheme
+
+    static func == (lhs: TrendChart, rhs: TrendChart) -> Bool {
+        lhs.values == rhs.values
+    }
 
     private var palette: Palette { Palette.of(colorScheme) }
 
@@ -313,10 +319,13 @@ struct TrendChart: View {
     }
 
     var body: some View {
+        let runs = trendRuns(values)
+        let count = values.count
+        let grad = gradient
         ZStack {
             RoundedRectangle(cornerRadius: 3).fill(palette.barTrack)
-            gradient.opacity(0.32).mask(TrendArea(values: values))
-            gradient.mask(TrendLine(values: values).stroke(
+            grad.opacity(0.32).mask(TrendArea(runs: runs, count: count))
+            grad.mask(TrendLine(runs: runs, count: count).stroke(
                 style: StrokeStyle(lineWidth: 1.5, lineCap: .round,
                                    lineJoin: .round)))
         }
@@ -353,11 +362,11 @@ private func trendY(_ value: Double, in rect: CGRect) -> CGFloat {
 
 /// The area under each run, closed down to the baseline (filled by the wash).
 private struct TrendArea: Shape {
-    let values: [Int?]
+    let runs: [[(Int, Double)]]
+    let count: Int
     func path(in rect: CGRect) -> Path {
         var path = Path()
-        let count = values.count
-        for run in trendRuns(values) where run.count >= 2 {
+        for run in runs where run.count >= 2 {
             path.move(to: CGPoint(x: trendX(run[0].0, count: count, in: rect),
                                   y: rect.maxY))
             for (index, value) in run {
@@ -377,11 +386,11 @@ private struct TrendArea: Shape {
 /// The curve's top edge (stroked at full strength). An isolated minute between
 /// gaps has no line, so it is drawn as a small dot instead.
 private struct TrendLine: Shape {
-    let values: [Int?]
+    let runs: [[(Int, Double)]]
+    let count: Int
     func path(in rect: CGRect) -> Path {
         var path = Path()
-        let count = values.count
-        for run in trendRuns(values) {
+        for run in runs {
             if run.count == 1 {
                 let point = CGPoint(
                     x: trendX(run[0].0, count: count, in: rect),

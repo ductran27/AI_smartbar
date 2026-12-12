@@ -26,6 +26,8 @@ final class AgyStatus: ObservableObject {
     /// Network-backed CLI poll, so stay conservative; the popover also
     /// refreshes on open (throttled by ifOlderThan). Pinned by tests/test_agy.py.
     static let refreshInterval: TimeInterval = 180
+    /// Relaxed cadence when another provider owns the status bar.
+    static let backgroundInterval: TimeInterval = 480
 
     var activeAccount: Account? { accounts.first(where: { $0.active }) }
 
@@ -63,6 +65,7 @@ final class AgyStatus: ObservableObject {
     private var generation = 0  // stamps fetches; a removal supersedes them
     private var lastStarted: Date?
     private let alerts = GeminiAlertTracker()
+    private(set) var isBackgroundMode = false
 
     private struct FetchResult {
         let accounts: [Account]
@@ -78,13 +81,26 @@ final class AgyStatus: ObservableObject {
         }
     }
 
+    private var currentInterval: TimeInterval {
+        isBackgroundMode ? Self.backgroundInterval : Self.refreshInterval
+    }
+
     private func startTimer() {
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: Self.refreshInterval,
+        let interval = currentInterval
+        timer = Timer.scheduledTimer(withTimeInterval: interval,
                                      repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
-        timer?.tolerance = Self.refreshInterval / 10
+        timer?.tolerance = interval / 10
+    }
+
+    func setBackgroundMode(_ background: Bool) {
+        guard background != isBackgroundMode else { return }
+        isBackgroundMode = background
+        if trackingEnabled, !envDisabled {
+            startTimer()
+        }
     }
 
     func setEnabled(_ enabled: Bool) {

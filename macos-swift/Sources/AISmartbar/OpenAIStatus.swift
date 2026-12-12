@@ -22,6 +22,8 @@ final class OpenAIStatus: ObservableObject {
     /// couple of minutes of lag is invisible; the popover also refreshes
     /// on open. Pinned by tests/test_codex.py.
     static let refreshInterval: TimeInterval = 120
+    /// Relaxed cadence when another provider owns the status bar.
+    static let backgroundInterval: TimeInterval = 360
 
     var activeAccount: Account? { accounts.first(where: { $0.active }) }
 
@@ -52,6 +54,7 @@ final class OpenAIStatus: ObservableObject {
     private var timer: Timer?
     private var generation = 0  // stamps fetches; a removal supersedes them
     private var lastStarted: Date?
+    private(set) var isBackgroundMode = false
 
     private struct FetchResult {
         let accounts: [Account]
@@ -65,13 +68,26 @@ final class OpenAIStatus: ObservableObject {
         }
     }
 
+    private var currentInterval: TimeInterval {
+        isBackgroundMode ? Self.backgroundInterval : Self.refreshInterval
+    }
+
     private func startTimer() {
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: Self.refreshInterval,
+        let interval = currentInterval
+        timer = Timer.scheduledTimer(withTimeInterval: interval,
                                      repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
-        timer?.tolerance = Self.refreshInterval / 10   // lets macOS coalesce wakeups
+        timer?.tolerance = interval / 10   // lets macOS coalesce wakeups
+    }
+
+    func setBackgroundMode(_ background: Bool) {
+        guard background != isBackgroundMode else { return }
+        isBackgroundMode = background
+        if trackingEnabled, !envDisabled {
+            startTimer()
+        }
     }
 
     func setEnabled(_ enabled: Bool) {

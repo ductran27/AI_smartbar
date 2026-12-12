@@ -31,6 +31,8 @@ final class UpdateStatus: ObservableObject {
     private var repoRoot = ""      // learned from the state file
     private var checkToken = 0     // generation of the result-clear timer
     private var triggeredAt: Date?
+    private var lastReloadAt: Date?
+    private var reloadGeneration = 0
     private var timer: Timer?
     private var activationObserver: NSObjectProtocol?
 
@@ -64,52 +66,70 @@ final class UpdateStatus: ObservableObject {
 
     private static var stateURL: URL { Launcher.cacheFile("update-state.json") }
 
-    /// Cheap: a small local JSON file, re-read whenever the popover opens.
-    func reload() {
+    /// Reads the updater's small local JSON file off the main thread so
+    /// opening the popover never stalls on synchronous disk I/O. Throttled
+    /// to 2 s unless `force` is set so `didBecomeActive` and `onAppear` don't
+    /// read it twice back-to-back on the same click.
+    func reload(force: Bool = false) {
         if let started = triggeredAt,
            Date().timeIntervalSince(started) > Self.updateGrace {
             isUpdating = false
             triggeredAt = nil
         }
-        guard let data = try? Data(contentsOf: Self.stateURL),
-              let raw = (try? JSONSerialization.jsonObject(with: data))
-                  as? [String: Any]
-        else { return }
-        if let root = raw["repoRoot"] as? String, !root.isEmpty {
-            repoRoot = root
+        let now = Date()
+        if !force, let last = lastReloadAt, now.timeIntervalSince(last) < 2 {
+            return
         }
-        // What to offer, and the same no-op guard on both halves: a target
-        // equal to what we already run means the updater hasn't re-checked
-        // since the restart, and re-offering it would be an upgrade to here.
-        //
-        // Two halves because the channels target different things. On
-        // release the target is a tag and `pendingVersion` carries it. On
-        // main the target is a COMMIT: ui_state leaves pendingVersion empty
-        // and puts the sha in `pendingRef`, so reading only the version field
-        // showed "up to date" to a device whose own updater had already
-        // decided to rebuild it — the button and the icon badge could never
-        // appear on a main-channel device at all.
-        //
-        // The fallback is reached only when pendingVersion is ABSENT, never
-        // when the guard above emptied it: on release, pendingRef holds the
-        // tag, and falling through to it would re-offer the very no-op the
-        // version guard just suppressed.
-        let pending = raw["pendingVersion"] as? String ?? ""
-        let next: String
-        if !pending.isEmpty {
-            next = (pending == AppVersion.current) ? "" : pending
-        } else {
-            // Compared against the sha this bundle was BUILT from, not the
-            // checkout's HEAD: the checkout moves on a fetch, the bundle only
-            // on a rebuild, and it is the rebuild being offered.
+        lastReloadAt = now
+        reloadGeneration += 1
+        let generation = reloadGeneration
+        let url = Self.stateURL
+        Task.detached(priority: .utility) {
+            guard let data = try? Data(contentsOf: url),
+                  let raw = (try? JSONSerialization.jsonObject(with: data))
+                      as? [String: Any]
+            else { return }
+            let root = raw["repoRoot"] as? String ?? ""
+            let pending = raw["pendingVersion"] as? String ?? ""
             let ref = raw["pendingRef"] as? String ?? ""
-            next = (ref.isEmpty || ref == AppBuild.sha)
-                ? "" : String(ref.prefix(AppBuild.abbrev))
+            let action = raw["action"] as? String ?? ""
+            let reason = raw["reason"] as? String ?? ""
+            await MainActor.run { [weak self] in
+                guard let self, generation == self.reloadGeneration else { return }
+                if !root.isEmpty {
+                    self.repoRoot = root
+                }
+                // What to offer, and the same no-op guard on both halves: a target
+                // equal to what we already run means the updater hasn't re-checked
+                // since the restart, and re-offering it would be an upgrade to here.
+                //
+                // Two halves because the channels target different things. On
+                // release the target is a tag and `pendingVersion` carries it. On
+                // main the target is a COMMIT: ui_state leaves pendingVersion empty
+                // and puts the sha in `pendingRef`, so reading only the version field
+                // showed "up to date" to a device whose own updater had already
+                // decided to rebuild it — the button and the icon badge could never
+                // appear on a main-channel device at all.
+                //
+                // The fallback is reached only when pendingVersion is ABSENT, never
+                // when the guard above emptied it: on release, pendingRef holds the
+                // tag, and falling through to it would re-offer the very no-op the
+                // version guard just suppressed.
+                let next: String
+                if !pending.isEmpty {
+                    next = (pending == AppVersion.current) ? "" : pending
+                } else {
+                    // Compared against the sha this bundle was BUILT from, not the
+                    // checkout's HEAD: the checkout moves on a fetch, the bundle only
+                    // on a rebuild, and it is the rebuild being offered.
+                    next = (ref.isEmpty || ref == AppBuild.sha)
+                        ? "" : String(ref.prefix(AppBuild.abbrev))
+                }
+                if next != self.pendingVersion { self.pendingVersion = next }
+                let blocked = action == "blocked" ? reason : ""
+                if blocked != self.blockedReason { self.blockedReason = blocked }
+            }
         }
-        if next != pendingVersion { pendingVersion = next }
-        let blocked = (raw["action"] as? String) == "blocked"
-            ? (raw["reason"] as? String ?? "") : ""
-        if blocked != blockedReason { blockedReason = blocked }
     }
 
     /// Ask the remote NOW, instead of waiting out the agent's 6-hourly timer.
@@ -144,7 +164,7 @@ final class UpdateStatus: ObservableObject {
                 // answer at all (missing checkout, unreadable JSON), so it is
                 // deliberately different from any label check_outcome emits.
                 self.checkResult = answer["label"] as? String ?? "✕ Could not check"
-                self.reload()          // the run rewrote the state file
+                self.reload(force: true)          // the run rewrote the state file
                 if let title = answer["title"] as? String,
                    let body = answer["body"] as? String {
                     UsageStore.notify(title: title, body: body)

@@ -175,6 +175,7 @@ struct AccountCardView: View, Equatable {
                 VStack(spacing: 9) {
                     ForEach(account.metrics) { metric in
                         MetricBarRow(metric: metric)
+                            .equatable()
                     }
                 }
             }

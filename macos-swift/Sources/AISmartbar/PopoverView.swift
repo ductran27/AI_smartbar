@@ -267,7 +267,7 @@ struct PopoverView: View {
     private func refreshTab(_ id: String) {
         switch id {
         case "claude":
-            if trackClaude { store.refresh() }
+            if trackClaude { store.refresh(ifOlderThan: 30) }
         case "openai":
             if trackOpenAI { openai.refresh(ifOlderThan: 30) }
         case "agy":
@@ -841,16 +841,29 @@ private struct PopoverWindowSizer: NSViewRepresentable {
     }
 
     func updateNSView(_ view: SizerView, context: Context) {
-        view.desiredHeight = contentHeight
-        view.scheduleResize()
+        view.update(height: contentHeight, tab: tab)
     }
 
     final class SizerView: NSView {
         var desiredHeight: CGFloat = 0
+        private var lastHeight: CGFloat = 0
+        private var lastTab: String = ""
+        private var delayedResize: DispatchWorkItem?
         private var observer: NSObjectProtocol?
+
+        func update(height: CGFloat, tab: String) {
+            let rounded = ceil(height)
+            desiredHeight = height
+            guard rounded != lastHeight || tab != lastTab else { return }
+            lastHeight = rounded
+            lastTab = tab
+            scheduleResize()
+        }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            delayedResize?.cancel()
+            delayedResize = nil
             if let observer {
                 NotificationCenter.default.removeObserver(observer)
                 self.observer = nil
@@ -868,20 +881,24 @@ private struct PopoverWindowSizer: NSViewRepresentable {
         }
 
         deinit {
+            delayedResize?.cancel()
             if let observer {
                 NotificationCenter.default.removeObserver(observer)
             }
         }
 
         func scheduleResize() {
+            delayedResize?.cancel()
             DispatchQueue.main.async { [weak self] in
                 self?.applyResize()
             }
             // Catch a delayed resize SwiftUI's MenuBarExtra posts on the
             // next runloop turn after a tab switch; no-op if already right.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            let work = DispatchWorkItem { [weak self] in
                 self?.applyResize()
             }
+            delayedResize = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
         }
 
         private func applyResize() {

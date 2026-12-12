@@ -107,9 +107,15 @@ final class TrackerPreferencesTests: XCTestCase {
         XCTAssertEqual(combined.size.height, MenuBarIcon.pillHeight)
         XCTAssertGreaterThan(combined.size.width, pills.size.width)
 
+        // Identical inputs return the cached NSImage reference so SwiftUI
+        // skips redundant NSStatusBarButton redraws on unrelated publishes.
+        let again = MenuBarIcon.composed(provider: "agy", pills: pills, badged: false)
+        XCTAssertTrue(combined === again)
+
         let badged = MenuBarIcon.composed(provider: "agy", pills: pills, badged: true)
         XCTAssertFalse(badged.isTemplate)
         XCTAssertEqual(badged.size.width, combined.size.width + MenuBarIcon.badgeDiameter)
+        XCTAssertFalse(combined === badged)
 
         let systemOnly = MenuBarIcon.composed(provider: "system", pills: nil, badged: false)
         XCTAssertTrue(systemOnly.isTemplate)

@@ -119,6 +119,18 @@ enum MenuBarIcon {
         return image
     }
 
+    private struct ComposedSlot: Hashable {
+        let provider: String
+        let badged: Bool
+    }
+
+    private struct ComposedEntry {
+        let pillsID: ObjectIdentifier?
+        let image: NSImage
+    }
+
+    private static var composedCache: [ComposedSlot: ComposedEntry] = [:]
+
     static let markGlyphSize: CGFloat = 12
     static let markToPillsGap: CGFloat = 1
 
@@ -129,13 +141,50 @@ enum MenuBarIcon {
     /// into one `NSImage(size:flipped:drawingHandler:)` keeps both visible
     /// while letting `NSColor.labelColor` adapt the mark to the menu bar's
     /// live light/dark appearance and keeping the quota pills colored.
+    ///
+    /// Cached per `(provider, badged)` slot against the `pills` reference so
+    /// unrelated store publishes (`isRefreshing`, minute clock ticks) return
+    /// the exact same `NSImage` instance without reallocating or leaking old
+    /// pill images.
     static func composed(provider: String,
                          pills: NSImage?,
                          badged: Bool = false) -> NSImage {
-        guard let pills else {
-            if !badged {
-                return providerMarkImage(for: provider, glyphSize: markGlyphSize)
+        let slot = ComposedSlot(provider: provider, badged: badged)
+        let pillsID = pills.map(ObjectIdentifier.init)
+        markLock.lock()
+        if let entry = composedCache[slot], entry.pillsID == pillsID {
+            markLock.unlock()
+            return entry.image
+        }
+        markLock.unlock()
+
+        let result: NSImage
+        if let pills {
+            let markWidth = markGlyphSize + 1
+            let pillsX = markWidth + markToPillsGap
+            let baseWidth = pillsX + pills.size.width
+            let totalWidth = badged ? baseWidth + badgeDiameter : baseWidth
+            let size = NSSize(width: totalWidth, height: pillHeight)
+            let image = NSImage(size: size, flipped: false) { _ in
+                drawFlippedMark(for: provider, width: markWidth, glyphSize: markGlyphSize)
+                pills.draw(at: NSPoint(x: pillsX, y: 0),
+                           from: .zero,
+                           operation: .sourceOver,
+                           fraction: 1)
+                if badged {
+                    let dot = NSRect(x: size.width - badgeDiameter,
+                                     y: pillHeight - badgeDiameter,
+                                     width: badgeDiameter, height: badgeDiameter)
+                    badgeColor.setFill()
+                    NSBezierPath(ovalIn: dot).fill()
+                }
+                return true
             }
+            image.isTemplate = false
+            result = image
+        } else if !badged {
+            result = providerMarkImage(for: provider, glyphSize: markGlyphSize)
+        } else {
             let markWidth = markGlyphSize + 1
             let size = NSSize(width: markWidth + badgeDiameter, height: pillHeight)
             let image = NSImage(size: size, flipped: false) { _ in
@@ -148,31 +197,13 @@ enum MenuBarIcon {
                 return true
             }
             image.isTemplate = false
-            return image
+            result = image
         }
 
-        let markWidth = markGlyphSize + 1
-        let pillsX = markWidth + markToPillsGap
-        let baseWidth = pillsX + pills.size.width
-        let totalWidth = badged ? baseWidth + badgeDiameter : baseWidth
-        let size = NSSize(width: totalWidth, height: pillHeight)
-        let image = NSImage(size: size, flipped: false) { _ in
-            drawFlippedMark(for: provider, width: markWidth, glyphSize: markGlyphSize)
-            pills.draw(at: NSPoint(x: pillsX, y: 0),
-                       from: .zero,
-                       operation: .sourceOver,
-                       fraction: 1)
-            if badged {
-                let dot = NSRect(x: size.width - badgeDiameter,
-                                 y: pillHeight - badgeDiameter,
-                                 width: badgeDiameter, height: badgeDiameter)
-                badgeColor.setFill()
-                NSBezierPath(ovalIn: dot).fill()
-            }
-            return true
-        }
-        image.isTemplate = false
-        return image
+        markLock.lock()
+        composedCache[slot] = ComposedEntry(pillsID: pillsID, image: result)
+        markLock.unlock()
+        return result
     }
 
     /// Draws the provider mark in top-down coordinates inside a bottom-up

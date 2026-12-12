@@ -50,6 +50,23 @@ struct AISmartbarApp: App {
             withData: withData)
     }
 
+    /// Relaxes background polling for enabled AI trackers that are not
+    /// currently driving the status bar. Checks each store's flag first so
+    /// steady-state renders do zero timer churn and zero dispatches.
+    private func syncBackgroundModes(for activeProvider: String) {
+        let claudeBG = activeProvider != "claude"
+        let openaiBG = activeProvider != "openai"
+        let agyBG = activeProvider != "agy"
+        guard store.isBackgroundMode != claudeBG
+            || openai.isBackgroundMode != openaiBG
+            || agy.isBackgroundMode != agyBG else { return }
+        DispatchQueue.main.async {
+            store.setBackgroundMode(claudeBG)
+            openai.setBackgroundMode(openaiBG)
+            agy.setBackgroundMode(agyBG)
+        }
+    }
+
     var body: some Scene {
         MenuBarExtra {
             PopoverView()
@@ -62,6 +79,7 @@ struct AISmartbarApp: App {
                 .environmentObject(system)
         } label: {
             let provider = activeMenuBarProvider
+            let _ = syncBackgroundModes(for: provider)
             let baseSummary: String = {
                 switch provider {
                 case "openai": return openai.accessibilitySummary

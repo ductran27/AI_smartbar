@@ -60,18 +60,36 @@ enum Launcher {
             atPath: root + "/bin/ai-smartbar") ? root : nil
     }
 
+    private static let cacheLock = NSLock()
+    private static var cachedLauncherPath: String?
+
     /// The installed/dev checkout's launcher, or nil when it cannot be found
     /// or is not executable (the callers keep their last-good data then).
+    /// Cached once found so repeated polls don't re-read update-state.json
+    /// and stat the filesystem on every subprocess spawn.
     static func path() -> String? {
+        cacheLock.lock()
+        if let cached = cachedLauncherPath {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
         guard let root = repoRoot() else { return nil }
         let launcher = root + "/bin/ai-smartbar"
-        return FileManager.default.isExecutableFile(atPath: launcher)
-            ? launcher : nil
+        guard FileManager.default.isExecutableFile(atPath: launcher) else {
+            return nil
+        }
+        cacheLock.lock()
+        cachedLauncherPath = launcher
+        cacheLock.unlock()
+        return launcher
     }
 
     /// launchd hands a GUI app a bare PATH, and the launcher's shebang has to
-    /// find python3 — the same prepend every inlined copy used.
-    static func environment() -> [String: String] {
+    /// find python3 — the same prepend every inlined copy used. Built once
+    /// because process environment and home directory are immutable at runtime.
+    private static let cachedEnvironment: [String: String] = {
         var environment = ProcessInfo.processInfo.environment
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         // Mirrors install/macos-update.sh's AGENT_PATH — /usr/sbin:/sbin
@@ -82,6 +100,10 @@ enum Launcher {
                                "/usr/sbin", "/sbin"]
             .joined(separator: ":")
         return environment
+    }()
+
+    static func environment() -> [String: String] {
+        cachedEnvironment
     }
 
     /// The interpreter to run a BUNDLED launcher with. A checkout install runs
