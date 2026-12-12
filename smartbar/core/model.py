@@ -303,7 +303,7 @@ def pill_states(account):
 
 
 OPENAI_IDLE_TEXT = "No Codex usage since this sign-in yet"
-AGY_IDLE_TEXT = "No AGY usage data yet"
+AGY_IDLE_TEXT = "No Gemini usage data yet"
 
 
 def state_text(account) -> str:

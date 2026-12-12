@@ -221,7 +221,7 @@ struct PopoverView: View {
     private func tabTitle(for id: String) -> String {
         switch id {
         case "openai": return "OpenAI"
-        case "agy": return "AGY"
+        case "agy": return "Gemini"
         case "system":
             // Show a count while leftovers are burning; calm = a plain
             // "System". The payload's own count covers the FULL junk set,

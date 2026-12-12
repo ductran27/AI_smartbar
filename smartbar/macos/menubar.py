@@ -262,7 +262,7 @@ class SmartBarApp(rumps.App):
                     items.append(rumps.MenuItem(model.menu_row(acct)))
             if getattr(c.snapshot, "agy", None):
                 items.append(None)
-                items.append(rumps.MenuItem("AGY"))
+                items.append(rumps.MenuItem("Gemini"))
                 for acct in c.snapshot.agy:
                     # Read-only: no switcher exists for agy logins.
                     items.append(rumps.MenuItem(model.menu_row(acct)))

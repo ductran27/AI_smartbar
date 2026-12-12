@@ -880,7 +880,7 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
     if openai:
         tabs.append(("openai", "OpenAI"))
     if agy_accounts:
-        tabs.append(("agy", "AGY"))
+        tabs.append(("agy", "Gemini"))
     if system is not None:
         # The payload's own count (from the FULL junk set), not a count of
         # the 8 rows the panel displays — 9 burning orphans read "System · 8"
