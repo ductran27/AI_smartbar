@@ -122,19 +122,14 @@ struct AISmartbarApp: App {
                 default: return store.icon
                 }
             }()
-            let markIcon = MenuBarIcon.providerMarkImage(for: provider)
-            HStack(spacing: 2) {
-                Image(nsImage: provider == "system" && !updates.pendingVersion.isEmpty
-                      ? MenuBarIcon.badged(markIcon)
-                      : markIcon)
-                if provider != "system" {
-                    Image(nsImage: updates.pendingVersion.isEmpty
-                          ? pillIcon
-                          : MenuBarIcon.badged(pillIcon))
-                }
+            let statusIcon = MenuBarIcon.composed(
+                provider: provider,
+                pills: provider == "system" ? nil : pillIcon,
+                badged: !updates.pendingVersion.isEmpty)
+            HStack(spacing: 3) {
+                Image(nsImage: statusIcon)
                 if !labelText.isEmpty {
                     MenuBarLabel(text: labelText, status: labelStatus)
-                        .padding(.leading, 1)
                 }
             }
             .accessibilityElement(children: .ignore)

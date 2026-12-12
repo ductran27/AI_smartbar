@@ -109,18 +109,7 @@ enum MenuBarIcon {
         let image = NSImage(size: canvas, flipped: true) { _ in
             NSColor.black.setStroke()
             NSColor.black.setFill()
-            switch kind {
-            case "claude":
-                drawClaudeMark(origin: NSPoint(x: ox, y: oy), size: glyphSize)
-            case "openai":
-                drawOpenAIMark(origin: NSPoint(x: ox, y: oy), size: glyphSize)
-            case "agy":
-                drawAgyMark(origin: NSPoint(x: ox, y: oy), size: glyphSize)
-            case "system":
-                drawSystemMark(origin: NSPoint(x: ox, y: oy), size: glyphSize)
-            default:
-                drawClaudeMark(origin: NSPoint(x: ox, y: oy), size: glyphSize)
-            }
+            drawMark(for: kind, origin: NSPoint(x: ox, y: oy), size: glyphSize)
             return true
         }
         image.isTemplate = true
@@ -128,6 +117,96 @@ enum MenuBarIcon {
         markCache[key] = image
         markLock.unlock()
         return image
+    }
+
+    static let markGlyphSize: CGFloat = 12
+    static let markToPillsGap: CGFloat = 1
+
+    /// Combines the provider mark and the colored twin-pill quota bars into a
+    /// single `NSImage`. SwiftUI's `MenuBarExtra` label maps to a single
+    /// `NSStatusBarButton` (at most one `Image` + one `Text`), so placing two
+    /// `Image` views in an `HStack` silently drops the second one. Drawing
+    /// into one `NSImage(size:flipped:drawingHandler:)` keeps both visible
+    /// while letting `NSColor.labelColor` adapt the mark to the menu bar's
+    /// live light/dark appearance and keeping the quota pills colored.
+    static func composed(provider: String,
+                         pills: NSImage?,
+                         badged: Bool = false) -> NSImage {
+        guard let pills else {
+            if !badged {
+                return providerMarkImage(for: provider, glyphSize: markGlyphSize)
+            }
+            let markWidth = markGlyphSize + 1
+            let size = NSSize(width: markWidth + badgeDiameter, height: pillHeight)
+            let image = NSImage(size: size, flipped: false) { _ in
+                drawFlippedMark(for: provider, width: markWidth, glyphSize: markGlyphSize)
+                let dot = NSRect(x: size.width - badgeDiameter,
+                                 y: pillHeight - badgeDiameter,
+                                 width: badgeDiameter, height: badgeDiameter)
+                badgeColor.setFill()
+                NSBezierPath(ovalIn: dot).fill()
+                return true
+            }
+            image.isTemplate = false
+            return image
+        }
+
+        let markWidth = markGlyphSize + 1
+        let pillsX = markWidth + markToPillsGap
+        let baseWidth = pillsX + pills.size.width
+        let totalWidth = badged ? baseWidth + badgeDiameter : baseWidth
+        let size = NSSize(width: totalWidth, height: pillHeight)
+        let image = NSImage(size: size, flipped: false) { _ in
+            drawFlippedMark(for: provider, width: markWidth, glyphSize: markGlyphSize)
+            pills.draw(at: NSPoint(x: pillsX, y: 0),
+                       from: .zero,
+                       operation: .sourceOver,
+                       fraction: 1)
+            if badged {
+                let dot = NSRect(x: size.width - badgeDiameter,
+                                 y: pillHeight - badgeDiameter,
+                                 width: badgeDiameter, height: badgeDiameter)
+                badgeColor.setFill()
+                NSBezierPath(ovalIn: dot).fill()
+            }
+            return true
+        }
+        image.isTemplate = false
+        return image
+    }
+
+    /// Draws the provider mark in top-down coordinates inside a bottom-up
+    /// (`flipped: false`) drawing handler, tinted with `NSColor.labelColor`
+    /// so it tracks the menu bar's live light/dark vibrancy.
+    private static func drawFlippedMark(for kind: String,
+                                        width: CGFloat,
+                                        glyphSize: CGFloat) {
+        let ox = (width - glyphSize) / 2
+        let oy = (pillHeight - glyphSize) / 2
+        NSGraphicsContext.saveGraphicsState()
+        let flip = NSAffineTransform()
+        flip.translateX(by: 0, yBy: pillHeight)
+        flip.scaleX(by: 1, yBy: -1)
+        flip.concat()
+        NSColor.labelColor.setStroke()
+        NSColor.labelColor.setFill()
+        drawMark(for: kind, origin: NSPoint(x: ox, y: oy), size: glyphSize)
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
+    private static func drawMark(for kind: String, origin: NSPoint, size: CGFloat) {
+        switch kind {
+        case "claude":
+            drawClaudeMark(origin: origin, size: size)
+        case "openai":
+            drawOpenAIMark(origin: origin, size: size)
+        case "agy":
+            drawAgyMark(origin: origin, size: size)
+        case "system":
+            drawSystemMark(origin: origin, size: size)
+        default:
+            drawClaudeMark(origin: origin, size: size)
+        }
     }
 
     private static let claudeReach: [CGFloat] =

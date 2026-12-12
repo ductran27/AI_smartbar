@@ -99,4 +99,19 @@ final class TrackerPreferencesTests: XCTestCase {
             XCTAssertEqual(img.size.height, MenuBarIcon.pillHeight)
         }
     }
+
+    func testComposedStatusIconCombinesMarkAndTwinPillsInSingleImage() {
+        let pills = MenuBarIcon.image(for: [(0.40, .green), (0.75, .low)])
+        let combined = MenuBarIcon.composed(provider: "agy", pills: pills, badged: false)
+        XCTAssertFalse(combined.isTemplate)
+        XCTAssertEqual(combined.size.height, MenuBarIcon.pillHeight)
+        XCTAssertGreaterThan(combined.size.width, pills.size.width)
+
+        let badged = MenuBarIcon.composed(provider: "agy", pills: pills, badged: true)
+        XCTAssertFalse(badged.isTemplate)
+        XCTAssertEqual(badged.size.width, combined.size.width + MenuBarIcon.badgeDiameter)
+
+        let systemOnly = MenuBarIcon.composed(provider: "system", pills: nil, badged: false)
+        XCTAssertTrue(systemOnly.isTemplate)
+    }
 }
