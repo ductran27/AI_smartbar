@@ -306,8 +306,8 @@ def _card(shapes, hits, s, account, top, now, hover, confirm=""):
                 button_cy, "Remove", hover=hover, danger=True,
                 tooltip=confirm_tip)
         header_h = question_h + t.CARD_INNER_GAP + t.BUTTON_H
-        _card_body(shapes, s, account, top, now, inner_l, inner_r,
-                   header_h=header_h)
+        _card_body(shapes, hits, s, account, top, now, inner_l, inner_r,
+                   pid=pid, header_h=header_h)
         return height
 
     head_cy = top + t.CARD_PAD_V + t.CARD_HEADER_H / 2
@@ -404,12 +404,12 @@ def _card(shapes, hits, s, account, top, now, hover, confirm=""):
                       label_r - label_l, t.CARD_HEADER_H,
                       tooltip=account.email))
 
-    _card_body(shapes, s, account, top, now, inner_l, inner_r)
+    _card_body(shapes, hits, s, account, top, now, inner_l, inner_r, pid=pid)
     return height
 
 
-def _card_body(shapes, s, account, top, now, inner_l, inner_r,
-               header_h=t.CARD_HEADER_H):
+def _card_body(shapes, hits, s, account, top, now, inner_l, inner_r,
+               pid="", header_h=t.CARD_HEADER_H):
     """Metric rows, or the explanatory line on a data-less card — shared by
     the normal header and the (possibly taller) remove-confirm header.
 
@@ -454,6 +454,10 @@ def _card_body(shapes, s, account, top, now, inner_l, inner_r,
         shapes.append(t.Label(inner_l, label_cy, metric.label,
                               size=t.SIZE_ROW_LABEL, bold=True, color=s.text,
                               max_width=t.LABEL_W))
+        detail = getattr(metric, "detail", "") or ""
+        if detail:
+            hits.append(t.Hit(f"card:{pid}", inner_l, row_top, t.LABEL_W,
+                              t.ROW_LABEL_H, tooltip=detail))
         # Countdown recomputed from the absolute reset time so an old
         # snapshot still shows a live wait (mirror of Metric.liveCountdown).
         countdown = remaining_text(metric.resets_at, now) or metric.countdown

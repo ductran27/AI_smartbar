@@ -75,7 +75,8 @@ final class AgyStatus: ObservableObject {
                        label: metric["label"] as? String ?? "?",
                        pct: (metric["pct"] as? NSNumber)?.doubleValue ?? 0,
                        resetsAt: metric["resetsAt"] as? String ?? "",
-                       countdown: "")
+                       countdown: "",
+                       detail: metric["detail"] as? String ?? "")
             }
             var account = Account(
                 number: index + 1,

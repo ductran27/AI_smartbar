@@ -34,8 +34,8 @@ struct MetricBarRow: View {
                     .lineLimit(1)
                     .frame(width: 73, alignment: .leading)
                     // Per-model names ("GPT-5.3-Codex-Spark") outgrow the
-                    // column; the full name is one hover away.
-                    .help(metric.label)
+                    // column; the full name (or AGY model group) is one hover away.
+                    .help(metric.detail.isEmpty ? metric.label : metric.detail)
                 // The countdown ticks live from the absolute reset time
                 // while the popover is open instead of freezing at fetch
                 // time.

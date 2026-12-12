@@ -135,12 +135,12 @@ def _group_meta(group_name: str, bucket_id: str) -> tuple:
     gname = (group_name or "").strip()
     glow = gname.lower()
     if bid.startswith("gemini-") or glow.startswith("gemini"):
-        return ("gemini", "Gemini", "G")
+        return ("gemini", "Gemini", "Gemini")
     if bid.startswith("3p-") or "claude" in glow or "gpt" in glow:
-        return ("3p", "3P", "3P")
+        return ("3p", "Claude", "Claude")
     slug = re.sub(r"[^a-z0-9]+", "-", glow).strip("-") or "other"
     head = (gname.split() or [slug])[0][:6]
-    return (slug, head, head[:2].upper())
+    return (slug, head, head)
 
 
 def _window_span(window: str, bucket_id: str = "") -> str:
@@ -185,7 +185,8 @@ def parse_usage(text: str, now=None) -> dict:
     for group in groups:
         if not isinstance(group, dict):
             continue
-        group_name = group.get("name") or ""
+        group_name = (group.get("name") or "").strip()
+        group_desc = (group.get("description") or "").strip()
         for bucket in group.get("buckets") or []:
             if not isinstance(bucket, dict):
                 continue
@@ -199,6 +200,8 @@ def parse_usage(text: str, now=None) -> dict:
             key = f"{prefix}:{span}"
             label = f"{label_prefix} {span}"
             short = f"{short_prefix} {span}"
+            title = f"{group_name} ({span})" if group_name else label
+            detail = f"{title}\n{group_desc}" if group_desc else title
             pct = round(max(0.0, min(100.0, (1.0 - float(rem)) * 100.0)), 1)
             raw_reset = (bucket.get("reset_time") or "").strip()
             resets = parse_iso(raw_reset)
@@ -212,6 +215,7 @@ def parse_usage(text: str, now=None) -> dict:
             metrics[key] = {
                 "label": label,
                 "short": short,
+                "detail": detail,
                 "pct": pct,
                 "resets_at": resets_at,
                 "at": now_iso,
@@ -367,7 +371,8 @@ def _rows(entry: dict, active: bool, now) -> list:
             label=window.get("label") or key,
             short=window.get("short") or key,
             pct=pct,
-            resets_at=resets_at))
+            resets_at=resets_at,
+            detail=window.get("detail") or ""))
     return rows
 
 
@@ -411,6 +416,6 @@ def payload(now=None, *, fresh: bool = True) -> dict:
         "stateText": model.state_text(account),
         "updatedAt": entries.get(account.email, {}).get("measuredAt", ""),
         "metrics": [{"key": m.key, "label": m.label, "short": m.short,
-                     "pct": m.pct, "resetsAt": m.resets_at}
+                     "detail": m.detail, "pct": m.pct, "resetsAt": m.resets_at}
                     for m in account.metrics],
     } for account in accts]}

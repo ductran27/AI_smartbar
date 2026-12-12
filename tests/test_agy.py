@@ -32,6 +32,7 @@ def _sample_usage(now: datetime, *, gem_5h_rem=0.89625, gem_wk_rem=0.39395,
                 "groups": [
                     {
                         "name": "Gemini Models",
+                        "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
                         "buckets": [
                             {
                                 "id": "gemini-weekly",
@@ -51,6 +52,7 @@ def _sample_usage(now: datetime, *, gem_5h_rem=0.89625, gem_wk_rem=0.39395,
                     },
                     {
                         "name": "Claude and GPT models",
+                        "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
                         "buckets": [
                             {
                                 "id": "3p-weekly",
@@ -111,8 +113,11 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(metrics["3p:7d"]["pct"], 0.0)
         self.assertEqual(metrics["gemini:5h"]["label"], "Gemini 5h")
         self.assertEqual(metrics["gemini:7d"]["label"], "Gemini 7d")
-        self.assertEqual(metrics["3p:5h"]["label"], "3P 5h")
-        self.assertEqual(metrics["3p:7d"]["label"], "3P 7d")
+        self.assertEqual(metrics["3p:5h"]["label"], "Claude 5h")
+        self.assertEqual(metrics["3p:7d"]["label"], "Claude 7d")
+        self.assertIn("Claude and GPT models (5h)", metrics["3p:5h"]["detail"])
+        self.assertIn("Claude Opus 5.5", metrics["3p:5h"]["detail"])
+        self.assertIn("Gemini Models (5h)", metrics["gemini:5h"]["detail"])
 
     def test_parse_usage_zeroes_past_reset_window(self):
         now = datetime(2026, 12, 12, 5, 0, tzinfo=timezone.utc)

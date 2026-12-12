@@ -108,6 +108,7 @@ class Metric:
     pct: float          # % used, as reported by cswap (same scale as /usage)
     resets_at: str = ""
     countdown: str = ""  # preformatted by cswap, e.g. "4h 3m"
+    detail: str = ""    # optional hover tooltip (e.g. AGY model group list)
 
 
 @dataclass

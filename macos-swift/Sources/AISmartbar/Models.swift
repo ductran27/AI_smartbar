@@ -116,6 +116,7 @@ struct Metric: Identifiable, Equatable {
     var pct: Double        // % used, as reported by cswap (the /usage scale)
     var resetsAt: String
     var countdown: String  // preformatted by cswap, e.g. "4h 3m"
+    var detail: String = "" // optional hover tooltip (e.g. AGY model group)
 
     var id: String { key }
     var status: Status { Thresholds.status(forUsedPct: pct) }
@@ -124,7 +125,8 @@ struct Metric: Identifiable, Equatable {
     /// cswap re-formats it on every list call, so comparing it made every
     /// poll look like a change and re-rendered every card for nothing.
     static func == (lhs: Metric, rhs: Metric) -> Bool {
-        lhs.key == rhs.key && lhs.label == rhs.label && lhs.pct == rhs.pct && lhs.resetsAt == rhs.resetsAt
+        lhs.key == rhs.key && lhs.label == rhs.label && lhs.pct == rhs.pct
+            && lhs.resetsAt == rhs.resetsAt && lhs.detail == rhs.detail
             && (!lhs.resetsAt.isEmpty || lhs.countdown == rhs.countdown)
     }
     var isScoped: Bool { key.hasPrefix("scoped:") }
