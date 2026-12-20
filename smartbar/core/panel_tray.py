@@ -16,6 +16,7 @@ import os
 import subprocess
 import sys
 import time
+import webbrowser
 from typing import Callable, NamedTuple
 
 from smartbar import __version__
@@ -110,6 +111,10 @@ class PanelTray:
         elif name.startswith("remove:"):
             # First click of the two-step removal: arm the in-card confirm.
             self.confirm = name.split(":", 1)[1]
+        elif name == "forecast":
+            forecast = getattr(self.controller.snapshot, "openai_forecast", None)
+            if forecast and forecast.get("url"):
+                webbrowser.open(forecast["url"])
         elif name.startswith("card:"):
             pass   # hover container — a click on the card body does nothing
         elif name.startswith("switch:agy:"):

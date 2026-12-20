@@ -695,6 +695,26 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
                           err_cy - t.REMOVE_HIT / 2, t.REMOVE_HIT,
                           t.REMOVE_HIT, tooltip="Dismiss"))
         cursor += block_h + t.CARD_GAP
+    forecast = getattr(snapshot, "openai_forecast", None) if snapshot else None
+    if selected == "openai" and openai and forecast:
+        # The "Tibo reset" odds (core/reset_forecast) — one quiet line above
+        # the cards, mirroring PopoverView.resetForecastRow. The whole row is
+        # the hit: hover explains the source, a click opens the forecast.
+        row_cy = cursor + t.STATE_ROW_H / 2
+        confidence = forecast.get("confidence", "")
+        conf_w = t.text_width(confidence, t.SIZE_CAPTION) if confidence else 0.0
+        if confidence:
+            shapes.append(t.Label(right, row_cy, confidence,
+                                  size=t.SIZE_CAPTION, anchor="right",
+                                  color=s.text_tertiary))
+        ink = s.text if hover == "forecast" else s.text_secondary
+        shapes.append(t.Label(t.PAD, row_cy, forecast.get("text", ""),
+                              size=t.SIZE_CAPTION, color=ink,
+                              max_width=right - t.PAD - conf_w
+                              - (t.HEADER_LABEL_GAP if confidence else 0.0)))
+        hits.append(t.Hit("forecast", t.PAD, cursor, right - t.PAD,
+                          t.STATE_ROW_H, tooltip=forecast.get("detail", "")))
+        cursor += t.STATE_ROW_H + t.CARD_GAP
     if selected == "claude":
         cards = accounts
     elif selected == "openai":

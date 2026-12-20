@@ -7,9 +7,19 @@
 import AppKit
 import Foundation
 
+/// The "Tibo reset" line above the OpenAI cards — display text from
+/// core/reset_forecast.py, decoded as is.
+struct ResetForecast: Equatable {
+    let text: String
+    let confidence: String
+    let detail: String
+    let url: URL?
+}
+
 @MainActor
 final class OpenAIStatus: ObservableObject {
     @Published private(set) var accounts: [Account] = []
+    @Published private(set) var forecast: ResetForecast?
     @Published private(set) var icon: NSImage = MenuBarIcon.image(for: [])
     @Published private(set) var isRefreshing = false
     @Published private(set) var hasFetched = false
@@ -59,6 +69,7 @@ final class OpenAIStatus: ObservableObject {
 
     private struct FetchResult {
         let accounts: [Account]
+        var forecast: ResetForecast?
         let disabled: Bool
     }
 
@@ -106,6 +117,7 @@ final class OpenAIStatus: ObservableObject {
             isRefreshing = false
             removeError = nil
             accounts = []
+            forecast = nil
             icon = MenuBarIcon.image(for: [])
         }
     }
@@ -131,11 +143,15 @@ final class OpenAIStatus: ObservableObject {
                     self.envDisabled = true
                     self.timer?.invalidate()
                     self.timer = nil
+                    self.forecast = nil
                     if !self.accounts.isEmpty {
                         self.accounts = []
                         self.icon = MenuBarIcon.image(for: [])
                     }
                     return
+                }
+                if fetched.forecast != self.forecast {
+                    self.forecast = fetched.forecast
                 }
                 if fetched.accounts != self.accounts {
                     self.accounts = fetched.accounts
@@ -202,6 +218,17 @@ final class OpenAIStatus: ObservableObject {
             account.stateTextOverride = row["stateText"] as? String ?? ""
             return account
         }
-        return FetchResult(accounts: accounts, disabled: false)
+        return FetchResult(accounts: accounts,
+                           forecast: forecast(raw["forecast"]),
+                           disabled: false)
+    }
+
+    nonisolated private static func forecast(_ value: Any?) -> ResetForecast? {
+        guard let row = value as? [String: Any],
+              let text = row["text"] as? String, !text.isEmpty else { return nil }
+        return ResetForecast(text: text,
+                             confidence: row["confidence"] as? String ?? "",
+                             detail: row["detail"] as? String ?? "",
+                             url: URL(string: row["url"] as? String ?? ""))
     }
 }

@@ -159,6 +159,8 @@ class Snapshot:
     # and a second active=True upend active_account, registration, best_switch
     # and the icon. UIs compose the tabs.
     openai: list = field(default_factory=list)
+    # The OpenAI tab's "Tibo reset" line (core/reset_forecast.display), or None.
+    openai_forecast: dict | None = None
     agy: list = field(default_factory=list)
     agy_error: str = ""
 

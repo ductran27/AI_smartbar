@@ -18,7 +18,7 @@ import os
 import re
 from datetime import datetime, timezone
 
-from smartbar.core import model, portable
+from smartbar.core import model, portable, reset_forecast
 from smartbar.core.reset_countdown_format import parse_iso
 
 DEFAULT_CODEX_HOME = "~/.codex"
@@ -484,7 +484,9 @@ def payload(now=None) -> dict:
         return {"accounts": [], "disabled": True}
     accts = accounts(now)
     entries = _load_registry().get("accounts") or {}
-    return {"accounts": [{
+    # No accounts means no tab, so no reason to ask the network either.
+    forecast = reset_forecast.current(now) if accts else None
+    return {"forecast": forecast, "accounts": [{
         "email": account.email,
         "plan": account.plan,
         "active": account.active,

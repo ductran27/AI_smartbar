@@ -797,6 +797,28 @@ class TestProviderTabs(unittest.TestCase):
         self.assertNotIn(layout.NO_ACCOUNTS, labels(built))
         self.assertTrue(any("Signed out" in text for text in labels(built)))
 
+    def test_openai_tab_shows_the_reset_forecast_row_above_the_cards(self):
+        s = self.snap_both()
+        s.openai_forecast = {"text": "Tibo reset: 11% in 24h, 20% in 48h",
+                             "confidence": "Medium confidence",
+                             "detail": "Unofficial forecast", "url": "https://x"}
+        built = layout.build(s, provider="openai", now=NOW)
+        self.assertIn("Tibo reset: 11% in 24h, 20% in 48h", labels(built))
+        self.assertIn("Medium confidence", labels(built))
+        row = next(h for h in built.hits if h.name == "forecast")
+        self.assertEqual(row.tooltip, "Unofficial forecast")
+        card = next(h for h in built.hits if h.name.startswith("card:"))
+        self.assertAlmostEqual(card.y, row.y + t.STATE_ROW_H + t.CARD_GAP)
+        plain = layout.build(self.snap_both(), provider="openai", now=NOW)
+        self.assertAlmostEqual(built.height - plain.height,
+                               t.STATE_ROW_H + t.CARD_GAP)
+
+    def test_reset_forecast_stays_off_the_claude_tab(self):
+        s = self.snap_both()
+        s.openai_forecast = {"text": "Tibo reset: 1% in 24h, 2% in 48h"}
+        built = layout.build(s, provider="claude", now=NOW)
+        self.assertFalse(any(h.name == "forecast" for h in built.hits))
+
     def test_openai_plan_badge_becomes_a_micro_chip(self):
         card = openai_account()
         card.plan = "Pro Lite"

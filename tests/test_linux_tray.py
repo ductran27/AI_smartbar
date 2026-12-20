@@ -248,6 +248,16 @@ class TestDismissErrorHit(GuiStubbedTestCase):
         tray.popover.refresh_layout.assert_called_once()
 
 
+class TestForecastHit(GuiStubbedTestCase):
+    def test_clicking_the_reset_forecast_opens_its_page(self):
+        mod = _reimport("smartbar.linux.tray")
+        tray = _bare_tray(mod, snapshot=mock.Mock(
+            openai_forecast={"url": "https://x/forecast"}))
+        with mock.patch.object(panel_tray.webbrowser, "open") as opened:
+            mod.Tray._on_popover_action(tray, "forecast")
+        opened.assert_called_once_with("https://x/forecast")
+
+
 class TestTabActionUpdatesProviderAndLayout(GuiStubbedTestCase):
     """A "tab:..." hit must update self.provider, and the very next popover
     layout must be built with that provider -- mirroring linux/tray.py's

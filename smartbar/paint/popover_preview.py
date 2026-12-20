@@ -69,6 +69,11 @@ def demo_snapshot():
         model.Account(number=2, email="former@openai.example", ok=False,
                       provider="openai", status="signed_out", metrics=[]),
     ]
+    snapshot.openai_forecast = {
+        "text": "Tibo reset: 11% in 24h, 20% in 48h",
+        "confidence": "Medium confidence",
+        "detail": "Unofficial forecast from tiboreset.com.",
+        "url": "https://tiboreset.com/forecast"}
     snapshot.agy = [
         model.Account(number=1, email="you@agy.example", active=True,
                       provider="agy", metrics=[
@@ -123,8 +128,10 @@ def render(path: str = "", *, scale: float = 2.0, demo: bool = False,
             snapshot, error = demo_snapshot(), f"demo data ({exc})"
         else:
             try:
-                from smartbar.core import codex
+                from smartbar.core import codex, reset_forecast
                 snapshot.openai = codex.accounts()
+                if snapshot.openai:
+                    snapshot.openai_forecast = reset_forecast.current()
             except Exception:             # the preview must never crash
                 pass
             try:

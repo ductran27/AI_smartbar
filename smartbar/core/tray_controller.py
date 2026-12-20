@@ -48,6 +48,7 @@ from smartbar.core import (
     plan,
     portable,
     presence,
+    reset_forecast,
     tray_prefs,
 )
 from smartbar.core import update as update_core
@@ -438,6 +439,7 @@ class TrayController:
                 presence.apply_counts(snap, presence_client.counts())
                 plan.apply_plans(snap, plan.plans_by_account())
             snap.openai = codex.accounts() if self.tracker_enabled("openai") else []
+            snap.openai_forecast = reset_forecast.current() if snap.openai else None
         except Exception:
             log.exception("could not add device counts, plans or ChatGPT accounts")
         try:

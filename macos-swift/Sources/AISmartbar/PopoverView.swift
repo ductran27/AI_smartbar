@@ -68,6 +68,9 @@ struct PopoverView: View {
                             loading: !openai.hasFetched || openai.isRefreshing,
                             message: "No OpenAI accounts found — sign in to Codex CLI")
                     } else {
+                        if let forecast = openai.forecast {
+                            resetForecastRow(forecast)
+                        }
                         openAIList
                     }
                 } else if selectedProvider == "agy" {
@@ -329,6 +332,33 @@ struct PopoverView: View {
         return ScrollingCardList(count: openai.accounts.count,
                                  scrollsPast: Self.listScrollsPast,
                                  maxHeight: Self.listMaxHeight) { cards }
+    }
+
+    /// The "Tibo reset" odds: one quiet line above the OpenAI cards, kept
+    /// below the bars in ink so it never competes with the usage itself.
+    /// Mirrors popover_layout's "forecast" row; a click opens the source.
+    @ViewBuilder
+    private func resetForecastRow(_ forecast: ResetForecast) -> some View {
+        let row = HStack(spacing: 8) {
+            Text(forecast.text)
+                .foregroundStyle(palette.textSecondary)
+            Spacer(minLength: 8)
+            if !forecast.confidence.isEmpty {
+                Text(forecast.confidence)
+                    .foregroundStyle(palette.textTertiary)
+            }
+        }
+        .font(.system(size: 12.5))
+        .lineLimit(1)
+        .contentShape(Rectangle())
+        .help(forecast.detail)
+        .accessibilityElement(children: .combine)
+        if let url = forecast.url {
+            Link(destination: url) { row }
+                .buttonStyle(.plain)
+        } else {
+            row
+        }
     }
 
     private var agyList: some View {

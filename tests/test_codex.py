@@ -58,7 +58,8 @@ class _CodexHome(unittest.TestCase):
         self.home.mkdir()
         patch = mock.patch.dict(os.environ, {
             "SMARTBAR_CODEX_HOME": str(self.home),
-            "SMARTBAR_CACHE_DIR": str(self.cache)})
+            "SMARTBAR_CACHE_DIR": str(self.cache),
+            "SMARTBAR_OPENAI_FORECAST": "off"})
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -476,6 +477,15 @@ class TestAccounts(_CodexHome):
         self.assertEqual(acct["metrics"][0]["pct"], 42.0)
         self.assertTrue(acct["metrics"][0]["resetsAt"].endswith("Z"))
         self.assertEqual(acct["updatedAt"], "2026-07-25T10:00:00Z")
+
+    def test_payload_carries_the_reset_forecast_only_with_accounts(self):
+        line = {"text": "Tibo reset: 1% in 24h, 2% in 48h"}
+        with mock.patch.object(codex.reset_forecast, "current",
+                               return_value=line) as current:
+            self.assertIsNone(codex.payload()["forecast"])
+            current.assert_not_called()
+            _write_auth(self.home, "a@x.com", "pro")
+            self.assertEqual(codex.payload()["forecast"], line)
 
     def test_live_login_without_usage_says_why_its_card_is_empty(self):
         _write_auth(self.home, "a@x.com", "pro")

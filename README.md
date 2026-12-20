@@ -222,6 +222,7 @@ EOF
 | `SMARTBAR_RED` | 90 | Turn dark red + notify at or above this % used |
 | `SMARTBAR_PLANS` | on | `off` hides subscription badges |
 | `SMARTBAR_OPENAI` | on | `off` hides the ChatGPT/Codex tab |
+| `SMARTBAR_OPENAI_FORECAST` | on | `off` hides the OpenAI tab's "Tibo reset" odds (the only network call it makes) |
 | `SMARTBAR_AGY` | on | `off` hides the Antigravity CLI (Gemini) tab |
 | `SMARTBAR_AGY_INTERVAL` | 180 | Minimum seconds between background `agy` polls (min 30) |
 | `SMARTBAR_WARMUP_AGY` | on | Gemini warmup groups: `on` (both), `gemini`, `3p`/`claude`, or `off` |
@@ -254,7 +255,9 @@ Shows device names (format: `platform-hostname`) and which account each is using
 
 ### The OpenAI tab
 
-When you sign in with `codex login` or the ChatGPT desktop app, an **OpenAI** tab appears alongside Claude. Shows usage for every ChatGPT/Codex account. Read entirely from Codex's local files — no network, no credentials touched.
+When you sign in with `codex login` or the ChatGPT desktop app, an **OpenAI** tab appears alongside Claude. Shows usage for every ChatGPT/Codex account. Usage is read entirely from Codex's local files — no credentials touched.
+
+Above the cards, a **Tibo reset** line shows the odds that Tibo (@thsottiaux) resets everyone's Codex limits early, e.g. `Tibo reset: 11% in 24h, 20% in 48h` with the forecast's confidence on the right. It comes from the unofficial [tiboreset.com](https://tiboreset.com/forecast) forecast, fetched at most once an hour with no account data sent; hover it for the last reset and the usual reset window, click it to open the site. Turn it off with `SMARTBAR_OPENAI_FORECAST=off`.
 
 **Differences from Claude:**
 - Numbers update *while Codex is running*, then hold still. No polling.
