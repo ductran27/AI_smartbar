@@ -272,7 +272,7 @@ def main() -> int:
                         help="with --preview-popover: which appearance to "
                              "render (the panel follows the system's at run "
                              "time; this is how the other one gets reviewed)")
-    parser.add_argument("--provider", choices=("claude", "openai", "agy", "system"),
+    parser.add_argument("--provider", choices=("claude", "openai", "agy"),
                         default="",
                         help="with --preview-popover --demo: which tab to "
                              "render (default: auto-resolve to Claude)")
@@ -317,27 +317,6 @@ def main() -> int:
     parser.add_argument("--presence-status", action="store_true",
                         help="name the devices behind the counts, and say "
                              "whether this one is visible to them")
-    parser.add_argument("--sysmon", action="store_true",
-                        help="print machine vitals + process groups as JSON "
-                             "(--json), or with --stream emit one JSON line "
-                             "per second until the parent exits (the macOS "
-                             "app's System-tab data source)")
-    parser.add_argument("--stream", action="store_true",
-                        help="with --sysmon: stream one line per second "
-                             "instead of a single snapshot")
-    parser.add_argument("--kill", metavar="TOKEN",
-                        help="kill the process named by a token from --sysmon "
-                             "(SIGTERM then SIGKILL) and print a JSON result; "
-                             "refuses other users' processes, live Claude/"
-                             "Codex sessions and AI smartbar itself")
-    parser.add_argument("--kill-junk", action="store_true",
-                        help="kill all safe orphaned junk trees currently "
-                             "reported by --sysmon (never touches dev servers "
-                             "or live sessions) and print a JSON result")
-    parser.add_argument("--sysmon-autokill", choices=("on", "off"),
-                        default=None,
-                        help="persist the System tab auto-kill toggle "
-                             "(on|off) and print a JSON result")
     parser.add_argument("--json", action="store_true",
                         help="with --check-update: print the result as JSON "
                              "(label/title/body/found) — this is how both UIs "
@@ -446,48 +425,6 @@ def main() -> int:
         ok, error = account_removal.remove(args.remove_account)
         print(json.dumps({"ok": ok, "error": error}))
         return 0 if ok else 1
-    if args.sysmon:
-        # SMARTBAR_SYSMON=off means OFF here too, not just in the painted
-        # trays: no sample, no stream. The bare {"disabled": true} body is
-        # deliberately not a SystemPayload — Swift's decode returns nil and
-        # the System tab disappears, with no Swift-side knowledge of the
-        # env var (the parity rule).
-        from smartbar import sysmon_runner
-        from smartbar.core import sysmon as sysmon_core
-        if not sysmon_core.enabled():
-            if not args.stream:
-                print(json.dumps({"disabled": True}))
-            return 0
-        if args.stream:
-            return sysmon_runner.stream()
-        print(json.dumps(sysmon_runner.background_tick()))
-        return 0
-    if args.kill is not None:
-        from smartbar import sysmon_runner
-        from smartbar.core import sysmon as sysmon_core
-        if not sysmon_core.enabled():
-            print(json.dumps({"ok": False, "error":
-                               "System tab is off (SMARTBAR_SYSMON=off)"}))
-            return 1
-        ok, error = sysmon_runner.kill(args.kill)
-        print(json.dumps({"ok": ok, "error": error}))
-        return 0 if ok else 1
-    if args.kill_junk:
-        from smartbar import sysmon_runner
-        from smartbar.core import sysmon as sysmon_core
-        if not sysmon_core.enabled():
-            print(json.dumps({"ok": False, "killed": 0, "error":
-                               "System tab is off (SMARTBAR_SYSMON=off)"}))
-            return 1
-        ok, killed, error = sysmon_runner.kill_all_junk()
-        print(json.dumps({"ok": ok, "killed": killed, "error": error}))
-        return 0 if ok else 1
-    if args.sysmon_autokill is not None:
-        from smartbar import sysmon_runner
-        enabled = sysmon_runner.save_autokill_override(
-            args.sysmon_autokill == "on")
-        print(json.dumps({"ok": True, "autoKill": enabled}))
-        return 0
     if sys.platform == "darwin":
         from smartbar.macos.menubar import main as ui_main
     elif sys.platform == "win32":

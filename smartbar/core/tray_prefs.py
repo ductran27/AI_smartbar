@@ -15,8 +15,7 @@ import os
 
 from smartbar.core import model, paths, portable
 
-PROVIDERS = ("claude", "openai", "agy", "system")
-AI_PROVIDERS = ("claude", "openai", "agy")
+PROVIDERS = ("claude", "openai", "agy")
 
 FOLLOW_TAB = "follow_tab"
 LOWEST_QUOTA = "lowest_quota"
@@ -25,7 +24,7 @@ AGY_SCOPE_WORST = "worst"
 AGY_SCOPE_GEMINI = "gemini"
 AGY_SCOPE_CLAUDE = "3p"
 
-_VALID_STATUS_SELECTIONS = frozenset(AI_PROVIDERS + (FOLLOW_TAB, LOWEST_QUOTA))
+_VALID_STATUS_SELECTIONS = frozenset(PROVIDERS + (FOLLOW_TAB, LOWEST_QUOTA))
 _VALID_AGY_SCOPES = frozenset((AGY_SCOPE_WORST, AGY_SCOPE_GEMINI, AGY_SCOPE_CLAUDE))
 
 _STATUS_LABELS = {
@@ -98,7 +97,6 @@ def can_disable(provider: str, enabled) -> bool:
 def resolve_status_provider(
     selection: str,
     active_tab: str,
-    last_ai_tab: str,
     enabled,
     with_data,
     worst_pct_by_provider: dict | None = None,
@@ -109,13 +107,11 @@ def resolve_status_provider(
     """
     enabled_set = set(enabled)
     with_data_set = set(with_data)
-    enabled_ai = [p for p in AI_PROVIDERS if p in enabled_set]
+    enabled_ai = [p for p in PROVIDERS if p in enabled_set]
 
     if selection == FOLLOW_TAB:
         if active_tab in enabled_ai:
             return active_tab
-        if last_ai_tab in enabled_ai:
-            return last_ai_tab
     elif selection == LOWEST_QUOTA:
         scores = worst_pct_by_provider or {}
         best = None
@@ -135,8 +131,6 @@ def resolve_status_provider(
             return p
     if enabled_ai:
         return enabled_ai[0]
-    if "system" in enabled_set:
-        return "system"
     return "claude"
 
 
@@ -192,7 +186,7 @@ def status_provider_label(selection: str) -> str:
 
 def next_status_provider(current: str, enabled) -> str:
     """Cycle through enabled status-bar provider options."""
-    enabled_ai = [p for p in AI_PROVIDERS if p in set(enabled)]
+    enabled_ai = [p for p in PROVIDERS if p in set(enabled)]
     order = enabled_ai + [LOWEST_QUOTA, FOLLOW_TAB]
     if not order:
         return "claude"

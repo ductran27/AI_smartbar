@@ -53,7 +53,7 @@ cd ~/tools/AI_smartbar
 That's it — the icon appears in your menu bar within a minute, and updates itself automatically. Uninstall with `--uninstall` (or `-Uninstall` on Windows).
 
 <details>
-<summary><b>More screenshots</b> — light appearance, ChatGPT tab, Gemini tab, System tab</summary>
+<summary><b>More screenshots</b> — light appearance, ChatGPT tab, Gemini tab</summary>
 
 <br>
 
@@ -63,8 +63,6 @@ That's it — the icon appears in your menu bar within a minute, and updates its
 | <img src="assets/screenshot-claude-dark.png" width="330" alt="Claude tab in dark appearance"> | <img src="assets/screenshot-claude-light.png" width="330" alt="Claude tab in light appearance"> |
 | **ChatGPT / Codex** | **Gemini (`agy`)** |
 | <img src="assets/screenshot-openai.png" width="330" alt="ChatGPT and Codex usage tab"> | <img src="assets/screenshot-gemini.png" width="330" alt="Gemini and 3P Claude usage tab"> |
-| **System tab (CPU, memory, leftover processes)** | |
-| <img src="assets/screenshot-system.png" width="330" alt="System tab showing CPU cores and process list"> | |
 
 </details>
 
@@ -125,7 +123,6 @@ All the details below are optional reading. Most users don't need to touch any o
 - [Settings that survive an update](#settings-that-survive-an-update)
 - [Device presence](#device-presence)
 - [The OpenAI tab details](#the-openai-tab)
-- [The System tab details](#the-system-tab)
 - [The Linux panel details](#the-linux-panel)
 - [Updating and releases](#updating-and-releases)
 - [Credential lifecycle](#credential-lifecycle)
@@ -184,7 +181,6 @@ Numbers are % USED (same scale as /usage). ▌ marks the ACTIVE account.
 - **Remove an account** — hover a card and click the ✕ that appears. Claude removal runs `cswap remove`; OpenAI removal just forgets the card.
 - **Device presence** (macOS) — hover a card's header to see how many of your devices have that account active right now, all burning the same budget. Only shown if >1 device.
 - **ChatGPT / Codex tab** — automatically appears when you sign in with Codex. Read-only (no switch); numbers update as Codex works, with fire-once threshold notifications at the red threshold. Remembers signed-out accounts and forgets them on hover.
-- **System tab** (macOS/Linux only) — per-core CPU, 60-minute history, memory, and orphaned processes from dead AI sessions. Click a ✕ to kill one process, click **Clean** to remove all safe junk orphans at once, or toggle **Auto-kill** directly in the System tab (or set `SMARTBAR_SYSMON_AUTOKILL=on`).
 - **⌃⌥A hotkey** (macOS/Windows) to open the panel from anywhere (no permission needed).
 - **Adaptive polling** — 60s when something is near a limit, 180s when calm. Respects claude-swap's per-account budget; never exceeds the API rate limit.
 - **Self-updating** — every device checks at login and every 6 hours. A red dot appears on the icon when an update is waiting; click **Update to vX.Y.Z** to apply it. Rolls back if it fails, never touches uncommitted work.
@@ -203,7 +199,6 @@ SMARTBAR_INTERVAL_IDLE=300              # every 5 min when calm (default 180)
 SMARTBAR_AUTO_ADD=off                   # don't auto-register new accounts
 SMARTBAR_PLANS=off                      # hide subscription badges
 SMARTBAR_OPENAI=off                     # hide ChatGPT tab
-SMARTBAR_SYSMON=off                     # hide System tab
 SMARTBAR_UPDATE=off                     # disable self-updating
 SMARTBAR_PRESENCE=off                   # don't publish device count
 SMARTBAR_WARMUP_DAILY_CAP=3             # max 3 warmup pings per account/day
@@ -230,8 +225,6 @@ EOF
 | `SMARTBAR_AGY` | on | `off` hides the Antigravity CLI (Gemini) tab |
 | `SMARTBAR_AGY_INTERVAL` | 180 | Minimum seconds between background `agy` polls (min 30) |
 | `SMARTBAR_WARMUP_AGY` | on | Gemini warmup groups: `on` (both), `gemini`, `3p`/`claude`, or `off` |
-| `SMARTBAR_SYSMON` | on | `off` hides the System tab |
-| `SMARTBAR_SYSMON_AUTOKILL` | off | `on` auto-kills junk orphans after 5 min |
 | `SMARTBAR_UPDATE` | on | `off` disables self-updating |
 | `SMARTBAR_UPDATE_INTERVAL` | 21600 | Seconds between update checks (min 300) |
 | `SMARTBAR_PRESENCE` | on | `off` disables device counting |
@@ -277,18 +270,6 @@ When [Antigravity CLI (`agy`)](https://antigravity.dev/) is signed in, a **Gemin
 - **Account switching:** Configure a companion switcher CLI implementing `list --json`, `switch <email>`, and `remove <email>` via **More options → Gemini switcher → Choose Switcher Script…**, via `SMARTBAR_AGY_SWITCHER`, or by placing `agy-swap` / `agy-switch` on `PATH` / `~/.local/bin`. Disable discovery with `SMARTBAR_AGY_SWITCHER=off`.
 - **Trackers &amp; Status bar icon:** Toggle individual providers off in **More options → Trackers** (disabled trackers stop polling completely). Under **Status bar icon**, choose **Follow selected tab**, **Auto (most constrained)**, or pin Claude / OpenAI / Gemini — plus choose whether Gemini's status-bar icon reads **Worst of Gemini &amp; Claude**, **Gemini models**, or **Claude models (3P)**.
 - **Multi-provider hover:** Hovering the menu-bar icon shows all enabled AI providers with live countdowns when more than one is active.
-
-### The System tab
-
-(macOS and Linux only.)
-
-What are your AI sessions costing the machine right now, and what did dead ones leave behind?
-
-- **Vitals:** Per-core CPU strip (one column per core), 60-minute history (drawn from the background poll, with gaps for sleep), memory %.
-- **Leftovers:** Junk (allowlisted orphans like headless Chrome, esbuild), idle (orphaned dev servers), and busy (everything else working hard). Click a ✕ to kill one cleanly (SIGTERM, then SIGKILL after 3s), or click **Clean** in the Leftovers header to remove all safe junk orphans with inline confirmation (never touches dev servers or live sessions). Kill is guarded — can only touch your own processes, never live Claude/Codex, never AI smartbar itself.
-- **Auto-kill:** Toggle **Auto-kill** directly at the bottom of the Leftovers card (persisted in `<cache>/sysmon-prefs.json`) or set `SMARTBAR_SYSMON_AUTOKILL=on` to clean up junk orphans automatically after 5 minutes (logged and notified). Opt-in because unattended process killing is a strong action.
-
-Disable entirely with `SMARTBAR_SYSMON=off`.
 
 ### The Linux panel
 

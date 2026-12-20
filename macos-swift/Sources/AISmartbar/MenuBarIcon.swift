@@ -87,37 +87,7 @@ enum MenuBarIcon {
 
     // MARK: - Provider mark for the macOS status bar
 
-    /// Cached template NSImages (one per provider kind) so the menu-bar label
-    /// never redraws vector paths on minute ticks. `isTemplate = true` lets
-    /// macOS tint the mark automatically for light/dark menu bar vibrancy.
-    private static var markCache: [String: NSImage] = [:]
     private static let markLock = NSLock()
-
-    static func providerMarkImage(for kind: String,
-                                  glyphSize: CGFloat = 13) -> NSImage {
-        let key = "\(kind)-\(Int(glyphSize))"
-        markLock.lock()
-        if let cached = markCache[key] {
-            markLock.unlock()
-            return cached
-        }
-        markLock.unlock()
-
-        let canvas = NSSize(width: glyphSize + 1, height: pillHeight)
-        let ox = (canvas.width - glyphSize) / 2
-        let oy = (canvas.height - glyphSize) / 2
-        let image = NSImage(size: canvas, flipped: true) { _ in
-            NSColor.black.setStroke()
-            NSColor.black.setFill()
-            drawMark(for: kind, origin: NSPoint(x: ox, y: oy), size: glyphSize)
-            return true
-        }
-        image.isTemplate = true
-        markLock.lock()
-        markCache[key] = image
-        markLock.unlock()
-        return image
-    }
 
     private struct ComposedSlot: Hashable {
         let provider: String
@@ -125,7 +95,7 @@ enum MenuBarIcon {
     }
 
     private struct ComposedEntry {
-        let pillsID: ObjectIdentifier?
+        let pillsID: ObjectIdentifier
         let image: NSImage
     }
 
@@ -147,10 +117,10 @@ enum MenuBarIcon {
     /// the exact same `NSImage` instance without reallocating or leaking old
     /// pill images.
     static func composed(provider: String,
-                         pills: NSImage?,
+                         pills: NSImage,
                          badged: Bool = false) -> NSImage {
         let slot = ComposedSlot(provider: provider, badged: badged)
-        let pillsID = pills.map(ObjectIdentifier.init)
+        let pillsID = ObjectIdentifier(pills)
         markLock.lock()
         if let entry = composedCache[slot], entry.pillsID == pillsID {
             markLock.unlock()
@@ -158,52 +128,32 @@ enum MenuBarIcon {
         }
         markLock.unlock()
 
-        let result: NSImage
-        if let pills {
-            let markWidth = markGlyphSize + 1
-            let pillsX = markWidth + markToPillsGap
-            let baseWidth = pillsX + pills.size.width
-            let totalWidth = badged ? baseWidth + badgeDiameter : baseWidth
-            let size = NSSize(width: totalWidth, height: pillHeight)
-            let image = NSImage(size: size, flipped: false) { _ in
-                drawFlippedMark(for: provider, width: markWidth, glyphSize: markGlyphSize)
-                pills.draw(at: NSPoint(x: pillsX, y: 0),
-                           from: .zero,
-                           operation: .sourceOver,
-                           fraction: 1)
-                if badged {
-                    let dot = NSRect(x: size.width - badgeDiameter,
-                                     y: pillHeight - badgeDiameter,
-                                     width: badgeDiameter, height: badgeDiameter)
-                    badgeColor.setFill()
-                    NSBezierPath(ovalIn: dot).fill()
-                }
-                return true
-            }
-            image.isTemplate = false
-            result = image
-        } else if !badged {
-            result = providerMarkImage(for: provider, glyphSize: markGlyphSize)
-        } else {
-            let markWidth = markGlyphSize + 1
-            let size = NSSize(width: markWidth + badgeDiameter, height: pillHeight)
-            let image = NSImage(size: size, flipped: false) { _ in
-                drawFlippedMark(for: provider, width: markWidth, glyphSize: markGlyphSize)
+        let markWidth = markGlyphSize + 1
+        let pillsX = markWidth + markToPillsGap
+        let baseWidth = pillsX + pills.size.width
+        let totalWidth = badged ? baseWidth + badgeDiameter : baseWidth
+        let size = NSSize(width: totalWidth, height: pillHeight)
+        let image = NSImage(size: size, flipped: false) { _ in
+            drawFlippedMark(for: provider, width: markWidth, glyphSize: markGlyphSize)
+            pills.draw(at: NSPoint(x: pillsX, y: 0),
+                       from: .zero,
+                       operation: .sourceOver,
+                       fraction: 1)
+            if badged {
                 let dot = NSRect(x: size.width - badgeDiameter,
                                  y: pillHeight - badgeDiameter,
                                  width: badgeDiameter, height: badgeDiameter)
                 badgeColor.setFill()
                 NSBezierPath(ovalIn: dot).fill()
-                return true
             }
-            image.isTemplate = false
-            result = image
+            return true
         }
+        image.isTemplate = false
 
         markLock.lock()
-        composedCache[slot] = ComposedEntry(pillsID: pillsID, image: result)
+        composedCache[slot] = ComposedEntry(pillsID: pillsID, image: image)
         markLock.unlock()
-        return result
+        return image
     }
 
     /// Draws the provider mark in top-down coordinates inside a bottom-up
@@ -233,8 +183,6 @@ enum MenuBarIcon {
             drawOpenAIMark(origin: origin, size: size)
         case "agy":
             drawAgyMark(origin: origin, size: size)
-        case "system":
-            drawSystemMark(origin: origin, size: size)
         default:
             drawClaudeMark(origin: origin, size: size)
         }
@@ -318,21 +266,5 @@ enum MenuBarIcon {
         let r = size * 0.12
         NSBezierPath(ovalIn: NSRect(x: cx - r, y: cy + size * 0.18 - r,
                                     width: r * 2, height: r * 2)).fill()
-    }
-
-    private static func drawSystemMark(origin: NSPoint, size: CGFloat) {
-        let cx = origin.x + size / 2
-        let cy = origin.y + size / 2
-        let path = NSBezierPath()
-        path.move(to: NSPoint(x: cx - size * 0.46, y: cy))
-        path.line(to: NSPoint(x: cx - size * 0.20, y: cy))
-        path.line(to: NSPoint(x: cx - size * 0.06, y: cy - size * 0.34))
-        path.line(to: NSPoint(x: cx + size * 0.10, y: cy + size * 0.30))
-        path.line(to: NSPoint(x: cx + size * 0.22, y: cy))
-        path.line(to: NSPoint(x: cx + size * 0.46, y: cy))
-        path.lineWidth = max(1.1, size * 0.14)
-        path.lineCapStyle = .round
-        path.lineJoinStyle = .round
-        path.stroke()
     }
 }

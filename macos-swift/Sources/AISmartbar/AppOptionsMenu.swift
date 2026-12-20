@@ -9,7 +9,6 @@ struct AppOptionsMenu: View {
     @EnvironmentObject private var plans: PlanStatus
     @EnvironmentObject private var openai: OpenAIStatus
     @EnvironmentObject private var agy: AgyStatus
-    @EnvironmentObject private var system: SystemStatus
     @EnvironmentObject private var warmup: WarmupStatus
     @EnvironmentObject private var updates: UpdateStatus
     @Environment(\.colorScheme) private var colorScheme
@@ -26,14 +25,12 @@ struct AppOptionsMenu: View {
     @AppStorage(TrackerPreference.trackClaudeKey) private var trackClaude = true
     @AppStorage(TrackerPreference.trackOpenAIKey) private var trackOpenAI = true
     @AppStorage(TrackerPreference.trackAgyKey) private var trackAgy = true
-    @AppStorage(TrackerPreference.trackSystemKey) private var trackSystem = true
 
     private var enabledTrackerSet: Set<String> {
         var set = Set<String>()
         if trackClaude { set.insert("claude") }
         if trackOpenAI && !openai.envDisabled { set.insert("openai") }
         if trackAgy && !agy.envDisabled { set.insert("agy") }
-        if trackSystem && !system.envDisabled { set.insert("system") }
         return set
     }
 
@@ -131,15 +128,6 @@ struct AppOptionsMenu: View {
                         agy.setEnabled(next)
                     }
                 ), envDisabled: agy.envDisabled)
-                trackerToggle("System", id: "system", isOn: Binding(
-                    get: { trackSystem && !system.envDisabled },
-                    set: { next in
-                        guard next || TrackerPreference.canDisable(
-                            "system", enabled: enabledTrackerSet) else { return }
-                        trackSystem = next
-                        system.setEnabled(next)
-                    }
-                ), envDisabled: system.envDisabled)
             } label: {
                 Label("Trackers", systemImage: "switch.2")
             }

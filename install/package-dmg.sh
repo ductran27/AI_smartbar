@@ -163,7 +163,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 EOF
 
 # --- bundle the Python backend so a DMG copy works without a checkout -------
-# The app is a front-end: the System tab, the OpenAI card and account removal
+# The app is a front-end: the OpenAI and Gemini cards and account removal
 # shell out to bin/ai-smartbar, and the account/usage cards to the user's own
 # cswap. A dragged-in copy has no clone for the launcher to live in, so ship one
 # inside the app — PresenceStatus.repoRoot() falls back to it, and Launcher runs

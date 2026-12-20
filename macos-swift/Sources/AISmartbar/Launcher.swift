@@ -1,9 +1,9 @@
 // One place to run `bin/ai-smartbar <args>` and read its JSON. Before this,
 // the same ~25 lines of Process setup — resolve the checkout, put python3 on
 // a launchd-stripped PATH, capture stdout, parse JSON — were copied into
-// OpenAIStatus, PlanStatus, PresenceStatus and AccountRemoval. The System
-// tab would have been a fifth copy; factoring it here instead keeps the PATH
-// fix and the "one shared answer" boundary in a single spot. Swift still maps
+// OpenAIStatus, PlanStatus, PresenceStatus and AccountRemoval. Factoring it
+// here keeps the PATH fix and the "one shared answer" boundary in a single
+// spot. Swift still maps
 // nothing: these helpers only run the launcher and hand back its decoded
 // JSON, exactly as the inlined copies did.
 import Foundation
@@ -51,8 +51,8 @@ enum Launcher {
 
     /// The Python backend install/package-dmg.sh copies into the app bundle
     /// (Contents/Resources/backend), so a dragged-in DMG copy with no clone can
-    /// still run the launcher-backed features (System tab, OpenAI card, account
-    /// removal). nil for a checkout build, which ships no such directory.
+    /// still run the launcher-backed features (OpenAI and Gemini cards,
+    /// account removal). nil for a checkout build, which ships no such directory.
     static func bundledBackendRoot() -> String? {
         guard let resources = Bundle.main.resourceURL else { return nil }
         let root = resources.appendingPathComponent("backend").path
@@ -136,8 +136,7 @@ enum Launcher {
     }
 
     /// A configured (but not yet started) Process, or nil if the launcher is
-    /// missing. The caller wires stdout/stderr and runs it — used both for
-    /// one-shot reads and for the long-lived `--sysmon --stream`.
+    /// missing. The caller wires stdout/stderr and runs it.
     static func process(_ args: [String]) -> Process? {
         guard let (executable, arguments) = invocation(args) else { return nil }
         let process = Process()

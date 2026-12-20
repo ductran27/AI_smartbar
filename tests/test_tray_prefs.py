@@ -4,7 +4,6 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
-from unittest import mock
 
 from smartbar.core import model, tray_prefs
 from smartbar.core import tray_controller as tc
@@ -57,16 +56,16 @@ class TestTrayPrefs(unittest.TestCase):
         self.assertFalse(tray_prefs.can_disable("claude", {"claude"}))
         self.assertTrue(tray_prefs.can_disable("claude", {"claude", "agy"}))
         normalized = tray_prefs.normalize(
-            {"track": {"claude": False, "openai": False, "agy": False, "system": False}}
+            {"track": {"claude": False, "openai": False, "agy": False}}
         )
         self.assertTrue(normalized["track"]["claude"])
 
     def test_resolve_lowest_quota_and_follow_tab(self):
-        enabled = {"claude", "openai", "agy", "system"}
+        enabled = {"claude", "openai", "agy"}
         with_data = {"claude", "openai", "agy"}
         self.assertEqual(
             tray_prefs.resolve_status_provider(
-                tray_prefs.LOWEST_QUOTA, "claude", "claude",
+                tray_prefs.LOWEST_QUOTA, "claude",
                 enabled, with_data,
                 {"claude": 40.0, "openai": 88.0, "agy": 62.0},
             ),
@@ -74,7 +73,7 @@ class TestTrayPrefs(unittest.TestCase):
         )
         self.assertEqual(
             tray_prefs.resolve_status_provider(
-                tray_prefs.FOLLOW_TAB, "system", "agy",
+                tray_prefs.FOLLOW_TAB, "agy",
                 enabled, with_data, {},
             ),
             "agy",
@@ -144,47 +143,6 @@ class TestTrayControllerParity(unittest.TestCase):
         self.assertEqual(len(lines), 2)
         self.assertTrue(lines[0].startswith("Gemini · "))
         self.assertTrue(lines[1].startswith("Claude · "))
-
-    def test_on_kill_junk_and_toggle_autokill_marshal_ui_updates(self):
-        self.ctrl.system = {
-            "leftovers": {
-                "autoKill": False,
-                "junkTokens": ["101:1", "102:2"],
-                "rows": [
-                    {"token": "101:1", "name": "esbuild"},
-                    {"token": "102:2", "name": "chrome"},
-                    {"token": "103:3", "name": "vite"},
-                ],
-            }
-        }
-        with mock.patch.object(tc.threading, "Thread",
-                               side_effect=lambda target, daemon=True: mock.Mock(start=target)), \
-             mock.patch.object(tc.sysmon_runner, "kill_all_junk",
-                               return_value=(True, 2, "")) as kill_fn, \
-             mock.patch.object(self.ctrl, "sysmon_tick") as tick_fn:
-            self.ctrl.on_kill_junk()
-            kill_fn.assert_called_once()
-            # Remaining row is the non-junk dev server.
-            self.assertEqual(
-                [r["token"] for r in self.ctrl.system["leftovers"]["rows"]],
-                ["103:3"],
-            )
-            # Re-tick is queued on UI thread, not invoked directly from worker.
-            tick_fn.assert_not_called()
-            self.host.drain()
-            tick_fn.assert_called_once()
-
-        with mock.patch.object(tc.threading, "Thread",
-                               side_effect=lambda target, daemon=True: mock.Mock(start=target)), \
-             mock.patch.object(tc.sysmon_runner, "save_autokill_override",
-                               return_value=True) as save_fn, \
-             mock.patch.object(self.ctrl, "sysmon_tick") as tick_fn:
-            self.ctrl.on_toggle_autokill(True)
-            save_fn.assert_called_once_with(True)
-            self.assertTrue(self.ctrl.system["leftovers"]["autoKill"])
-            tick_fn.assert_not_called()
-            self.host.drain()
-            tick_fn.assert_called_once()
 
 
 if __name__ == "__main__":

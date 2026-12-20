@@ -46,61 +46,6 @@ class TestUnexpectedFetchErrorsReachTheUser(ControllerTestCase):
         self.assertIn("TypeError", self.controller.last_error)
 
 
-class TestKillWorkerSurvivesRunnerExceptions(ControllerTestCase):
-    def test_exception_reports_and_reticks(self):
-        self.controller.system = {"leftovers": {"rows": []},
-                                  "busy": {"rows": []}}
-        with mock.patch.object(tc.sysmon_runner, "kill",
-                               side_effect=AttributeError("SIGKILL")):
-            self.controller.on_kill("1:1")
-            self.run_last_worker()
-            self.host.drain()
-        self.assertIn("Kill failed", self.controller.action_error)
-
-
-class TestSysmonTickInFlightGuard(ControllerTestCase):
-    def test_second_tick_waits_for_the_first(self):
-        with mock.patch.object(tc.sysmon, "enabled", return_value=True):
-            self.controller.sysmon_tick()
-            self.controller.sysmon_tick()     # first still in flight
-        self.assertEqual(self.thread_cls.call_count, 1)
-
-    def test_guard_clears_after_the_sample_lands(self):
-        payload = {"leftovers": {"rows": []}, "busy": {"rows": []},
-                   "alerts": []}
-        with mock.patch.object(tc.sysmon, "enabled", return_value=True), \
-             mock.patch.object(tc.sysmon_runner, "background_tick",
-                               return_value=payload):
-            self.controller.sysmon_tick()
-            self.run_last_worker()
-            self.host.drain()
-            self.controller.sysmon_tick()
-        self.assertEqual(self.thread_cls.call_count, 2)
-
-
-class TestSysmonGateLivesInTheHost(ControllerTestCase):
-    """Which hosts poll the System tab is the HOST's decision. The pure
-    controller carried a `sys.platform == "win32"` gate for a while (its
-    own rules forbid one), which made every tick-driving test in this suite
-    fail on the Windows CI leg; the Windows host simply never schedules a
-    tick instead."""
-
-    def test_the_controller_ticks_on_any_platform(self):
-        import sys
-        with mock.patch.object(sys, "platform", "win32"), \
-             mock.patch.object(tc.sysmon, "enabled", return_value=True):
-            self.controller.sysmon_tick()
-        self.assertEqual(self.thread_cls.call_count, 1)
-
-    def test_the_windows_host_never_schedules_a_tick(self):
-        import os
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        with open(os.path.join(root, "smartbar", "windows", "tray.py"),
-                  encoding="utf-8") as fh:
-            source = fh.read()
-        self.assertNotIn("sysmon_tick(", source)
-
-
 class TestBrokenCswapDoesNotHideAWaitingUpdate(ControllerTestCase):
     def test_apply_error_rereads_the_pending_update(self):
         # Resolve the module at TEST time: test_runner_portability reloads

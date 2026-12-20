@@ -51,7 +51,7 @@ class PanelTray:
         self.interval = TrayController.poll_interval_from_env()
         self.controller = TrayController(self)
         self.provider = ""   # panel tab; "" auto-resolves in the layout
-        self.confirm = ""    # card/row awaiting a remove/kill confirm, or ""
+        self.confirm = ""    # card awaiting a remove confirm, or ""
         self.controller._pending_update()  # seeds update_pending/blocked
         self.pinned = model.panel_pinned()
         self.popover = self._make_popover()
@@ -81,7 +81,7 @@ class PanelTray:
             error=c.last_error if c.snapshot is None else "",
             hover=hover, provider=self.provider, confirm=self.confirm,
             action_error=c.action_error, refreshing=c.refreshing,
-            stale_reason=c.last_error, system=c.system,
+            stale_reason=c.last_error,
             agy_stale=bool(c.snapshot and getattr(c.snapshot, "agy", None)
                            and agy_err),
             agy_stale_reason=agy_err)
@@ -102,12 +102,6 @@ class PanelTray:
             self.provider = name.split(":", 1)[1]
             self.confirm = ""
             self.controller.set_active_tab(self.provider)
-        elif name == "clean-junk":
-            self.confirm = ""
-            self.controller.on_kill_junk()
-        elif name == "toggle-autokill":
-            leftovers = (self.controller.system or {}).get("leftovers") or {}
-            self.controller.on_toggle_autokill(not bool(leftovers.get("autoKill")))
         elif name.startswith("confirm-remove:"):
             self.confirm = ""
             self.controller.on_remove(name.split(":", 1)[1])
@@ -116,16 +110,6 @@ class PanelTray:
         elif name.startswith("remove:"):
             # First click of the two-step removal: arm the in-card confirm.
             self.confirm = name.split(":", 1)[1]
-        elif name.startswith("confirm-kill:"):
-            self.confirm = ""
-            self.controller.on_kill(name.split(":", 1)[1])
-        elif name == "cancel-kill":
-            self.confirm = ""
-        elif name.startswith("kill:"):
-            # First click of the two-step kill: arm the in-row confirm.
-            self.confirm = name.split(":", 1)[1]
-        elif name.startswith("row:"):
-            pass   # hover container — a click on a process row does nothing
         elif name.startswith("card:"):
             pass   # hover container — a click on the card body does nothing
         elif name.startswith("switch:agy:"):
@@ -187,17 +171,6 @@ class PanelTray:
             rows.append(MenuRow(
                 f"◎ Status bar: {sel_label}",
                 self._on_cycle_status_provider))
-        if c.system is not None:
-            leftovers = c.system.get("leftovers") or {}
-            auto_on = bool(leftovers.get("autoKill"))
-            rows.append(MenuRow(
-                ("✓ " if auto_on else "   ") + "Auto-kill junk",
-                lambda next_on=not auto_on: c.on_toggle_autokill(next_on)))
-            junk_tokens = leftovers.get("junkTokens") or []
-            if junk_tokens:
-                rows.append(MenuRow(
-                    f"🧹 Clean {len(junk_tokens)} junk",
-                    c.on_kill_junk))
         rows.append(MenuRow("⟳ Refresh now", c._start_fetch))
         # Asks the REMOTE whether a release exists, which otherwise only the
         # updater's 6-hourly timer does. Hidden when this device has opted

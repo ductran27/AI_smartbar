@@ -25,30 +25,6 @@ def _demo():
     return demo_snapshot()
 
 
-_SYS_DEMO = {
-    "sampledAt": "21:24",
-    "machine": {"caption": "16 cores · 64 GB · load 1.0 · 2.0 · 3.0"},
-    "cpu": {"pct": 13, "cores": [40, 30, 10, 0, 5, 0],
-            "caption": "13 claude · 1141 procs"},
-    "history": {"pct": [10, None, 84, 91, 12], "peakText": "peak 91%",
-                "lastPct": 12},
-    "mem": {"pct": 54.9, "caption": "34.8 / 64 GB · 2.3 GB compressed",
-            "history": {"pct": [50, None, 58, 61, 55], "peakText": "peak 61%",
-                        "lastPct": 55}},
-    "leftovers": {"chip": "1 burning · 5.8 cores", "more": 0,
-                  "foot": "Auto-kill off · junk rules: 5",
-                  "rows": [{"token": "100:1000", "kind": "junk",
-                            "name": "Google Chrome (headless)",
-                            "sub": "pid 100 · cdp-prof-9603",
-                            "meta": "orphan · 6 h · 580%", "burning": True,
-                            "cores": 5.8, "mem": 440, "age": 21600}]},
-    "busy": {"caption": "≥ 50% CPU over two samples", "rows": [
-        {"token": "400:1", "kind": "session", "name": "claude", "sub": "×12",
-         "count": 12, "cpu": 40, "mem": 9000, "meta": "40% · 8.8 GB",
-         "killable": False}]},
-}
-
-
 @unittest.skipIf(cairo is None, "pycairo not installed")
 class TestFitTruncationMode(unittest.TestCase):
     """popover_draw._fit's two modes, mirroring SwiftUI's two truncation
@@ -202,65 +178,6 @@ class TestPopoverPainter(unittest.TestCase):
                                  blocked_reason="2 unpushed commit(s)"))
 
 
-@unittest.skipIf(cairo is None, "pycairo not installed")
-@unittest.skipIf(cairo is None, "pycairo not installed")
-class TestSystemPreview(unittest.TestCase):
-    def test_demo_system_has_the_payload_shape(self):
-        from smartbar.paint.popover_preview import demo_system
-        payload = demo_system()
-        for key in ("cpu", "mem", "history", "leftovers", "busy"):
-            self.assertIn(key, payload)
-        self.assertTrue(payload["leftovers"]["rows"])
-        # Memory carries its own trend, so the preview actually draws one.
-        self.assertIn("history", payload["mem"])
-        self.assertTrue(payload["mem"]["history"]["pct"])
-
-
-@unittest.skipIf(cairo is None, "pycairo not installed")
-class TestAreaChart(unittest.TestCase):
-    """_draw_area's branches: a normal run, a gap that breaks the curve, an
-    isolated minute (drawn as a dot), a single sample, and an all-gap series —
-    every one must render without raising."""
-
-    _STOPS = [(0.0, (0.24, 0.75, 0.55, 1.0)), (0.5, (0.85, 0.65, 0.29, 1.0)),
-              (1.0, (0.85, 0.33, 0.31, 1.0))]
-    _TRACK = (1.0, 1.0, 1.0, 0.09)
-
-    def _render(self, values):
-        from smartbar.paint import popover_draw
-        area = t.Area(10, 10, 300, 34, values, self._STOPS, self._TRACK)
-        built = t.Layout(width=320, height=54, shapes=[area])
-        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 320, 54)
-        popover_draw.draw(built, cairo.Context(surface))
-
-    def test_a_continuous_run_renders(self):
-        self._render([5, 20, 55, 91, 40, 12])
-
-    def test_a_gap_breaks_the_run(self):
-        self._render([80, 90, None, None, 10, 15])
-
-    def test_an_isolated_minute_between_gaps_renders(self):
-        self._render([None, 42, None, 88, None])
-
-    def test_a_single_sample_renders(self):
-        self._render([73])
-
-    def test_an_all_gap_series_is_just_the_track(self):
-        self._render([None, None, None])
-
-    def test_an_empty_series_is_just_the_track(self):
-        self._render([])
-
-    def test_preview_renders_the_system_tab(self):
-        from smartbar.paint.popover_preview import render
-        for scheme in ("dark", "light"):
-            with tempfile.TemporaryDirectory() as tmp:
-                path = os.path.join(tmp, f"sys-{scheme}.png")
-                out = render(path, demo=True, scheme=scheme, provider="system")
-                self.assertTrue(os.path.exists(out))
-                self.assertGreater(os.path.getsize(out), 1000)
-
-
 class TestGlyphDispatchCoversLayout(unittest.TestCase):
     """The test that matters most in stage 04: every Glyph.kind the layout
     can actually emit has to be a kind popover_draw._draw_glyph handles by
@@ -284,10 +201,6 @@ class TestGlyphDispatchCoversLayout(unittest.TestCase):
                         hover="card:claude:1"),
             layout.build(demo, action_error="Switch failed: in use",
                         hover="dismiss-error"),
-            # The System tab: its "system" tab mark and the kill ✕ on a
-            # hovered leftover row.
-            layout.build(demo, provider="system", system=_SYS_DEMO,
-                        hover="row:100:1000"),
         ]
         kinds = set()
         for built in builds:
@@ -309,7 +222,7 @@ class TestGlyphDispatchCoversLayout(unittest.TestCase):
         # if the demo snapshot ever stopped covering one of stage 04's new
         # kinds, "nothing is missing" would stop meaning "nothing broke".
         self.assertEqual(
-            {"claude", "openai", "warn", "pause", "system"}
+            {"claude", "openai", "warn", "pause"}
             - self._emitted_kinds(), set())
 
 

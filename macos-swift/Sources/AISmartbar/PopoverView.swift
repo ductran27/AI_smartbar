@@ -22,18 +22,15 @@ struct PopoverView: View {
     @EnvironmentObject private var updates: UpdateStatus
     @EnvironmentObject private var openai: OpenAIStatus
     @EnvironmentObject private var agy: AgyStatus
-    @EnvironmentObject private var system: SystemStatus
     @EnvironmentObject private var warmup: WarmupStatus
     @EnvironmentObject private var presence: PresenceStatus
     @EnvironmentObject private var plans: PlanStatus
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("providerTab") private var providerTab = "claude"
-    @AppStorage(TrackerPreference.lastAIProviderKey) private var lastAIProviderTab = "claude"
     @AppStorage(TrackerPreference.trackClaudeKey) private var trackClaude = true
     @AppStorage(TrackerPreference.trackOpenAIKey) private var trackOpenAI = true
     @AppStorage(TrackerPreference.trackAgyKey) private var trackAgy = true
-    @AppStorage(TrackerPreference.trackSystemKey) private var trackSystem = true
     /// Where the header's scroll buttons go next, reported by the card list
     /// on screen. Empty when that list does not scroll.
     @State private var listStep = CardListStep()
@@ -55,10 +52,9 @@ struct PopoverView: View {
                     }
                 }
                 // One error line for the card actions of the tab on screen —
-                // switching, removing or killing (a refused kill used to set
-                // SystemStatus.actionError that nothing displayed). Scoped per
-                // tab: one shared line let an old Claude switch error mask a
-                // newer OpenAI failure and follow the user onto every tab.
+                // switching or removing. Scoped per tab: one shared line let
+                // an old Claude switch error mask a newer OpenAI failure and
+                // follow the user onto every tab.
                 if let actionError {
                     Label(actionError, systemImage: "exclamationmark.triangle")
                         .font(.system(size: 12.5))
@@ -66,35 +62,7 @@ struct PopoverView: View {
                         .lineLimit(2)
                         .help(actionError)
                 }
-                if selectedProvider == "system" {
-                    // The System tab must not hide what a first run or a broken
-                    // cswap needs the user to SEE (mirror of popover_layout):
-                    // the loading/error/onboarding lines render above the vitals
-                    // (only when Claude tracking is enabled).
-                    if trackClaude {
-                        if store.snapshot == nil {
-                            loadingOrError
-                        } else if !hasClaudeAccounts && openai.accounts.isEmpty
-                                    && agy.accounts.isEmpty {
-                            Label("No accounts yet — sign in to Claude Code and it will be registered automatically",
-                                  systemImage: "person.crop.circle.badge.plus")
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(palette.textSecondary)
-                                .lineLimit(2)
-                        }
-                    }
-                    if let payload = system.payload {
-                        SystemView(payload: payload)
-                    } else if !trackClaude {
-                        HStack(spacing: 9) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("Loading system vitals…")
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(palette.textSecondary)
-                        }
-                    }
-                } else if selectedProvider == "openai" {
+                if selectedProvider == "openai" {
                     if openai.accounts.isEmpty {
                         providerEmptyState(
                             loading: !openai.hasFetched || openai.isRefreshing,
@@ -157,11 +125,9 @@ struct PopoverView: View {
         .onAppear {
             updates.reload()
             warmup.refresh(ifOlderThan: 120)
-            rememberAIProvider(selectedProvider)
             refreshTab(selectedProvider)
         }
         .onChange(of: selectedProvider) { next in
-            rememberAIProvider(next)
             refreshTab(next)
         }
         // Errors are about the last thing the user did; a fresh open
@@ -171,7 +137,6 @@ struct PopoverView: View {
             if openai.removeError != nil { openai.removeError = nil }
             if agy.switchError != nil { agy.switchError = nil }
             if agy.removeError != nil { agy.removeError = nil }
-            if system.actionError != nil { system.actionError = nil }
         }
     }
 
@@ -179,7 +144,6 @@ struct PopoverView: View {
         switch selectedProvider {
         case "openai": return openai.removeError
         case "agy": return agy.switchError ?? agy.removeError
-        case "system": return system.actionError
         default: return store.switchError ?? store.removeError
         }
     }
@@ -220,15 +184,11 @@ struct PopoverView: View {
         if trackClaude { list.append("claude") }
         if trackOpenAI && !openai.envDisabled { list.append("openai") }
         if trackAgy && !agy.envDisabled { list.append("agy") }
-        if trackSystem && !system.envDisabled { list.append("system") }
         return list
     }
 
-    /// The tabs that actually have something to show. System rides the same
-    /// row (its payload is present only when the feature is on), so the row
-    /// rule generalises from "both providers" to "two or more tabs" — a
-    /// Claude-only machine with System off looks exactly as it did before
-    /// (mirror of popover_layout.build).
+    /// The tabs that actually have something to show; the row itself shows
+    /// only with two or more (mirror of popover_layout.build).
     private var availableTabs: [String] {
         var tabs: [String] = []
         if hasClaudeAccounts { tabs.append("claude") }
@@ -237,9 +197,6 @@ struct PopoverView: View {
         }
         if trackAgy && !agy.envDisabled && !agy.accounts.isEmpty {
             tabs.append("agy")
-        }
-        if trackSystem && !system.envDisabled && system.payload != nil {
-            tabs.append("system")
         }
         return tabs
     }
@@ -260,12 +217,6 @@ struct PopoverView: View {
         availableTabs.first ?? enabledTrackers.first ?? "claude"
     }
 
-    private func rememberAIProvider(_ id: String) {
-        if TrackerPreference.aiProviders.contains(id), lastAIProviderTab != id {
-            lastAIProviderTab = id
-        }
-    }
-
     private func refreshTab(_ id: String) {
         switch id {
         case "claude":
@@ -274,8 +225,6 @@ struct PopoverView: View {
             if trackOpenAI { openai.refresh(ifOlderThan: 30) }
         case "agy":
             if trackAgy { agy.refresh(ifOlderThan: 30) }
-        case "system":
-            if trackSystem { system.refresh(ifOlderThan: 30) }
         default:
             break
         }
@@ -314,14 +263,6 @@ struct PopoverView: View {
         switch id {
         case "openai": return "OpenAI"
         case "agy": return "Gemini"
-        case "system":
-            // Show a count while leftovers are burning; calm = a plain
-            // "System". The payload's own count covers the FULL junk set,
-            // not only the 8 rows displayed (older payloads fall back).
-            let group = system.payload?.leftovers
-            let burning = group?.burning
-                ?? group?.rows.filter { $0.burning == true }.count ?? 0
-            return burning > 0 ? "System · \(burning)" : "System"
         default: return "Claude"
         }
     }
@@ -358,8 +299,7 @@ struct PopoverView: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .help(id == "system" ? "Show machine vitals and leftover processes"
-              : "Show \(title) accounts")
+        .help("Show \(title) accounts")
         // Selection is drawn only as ink weight; say it to VoiceOver too.
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -496,8 +436,7 @@ struct PopoverView: View {
                 .foregroundStyle(palette.text)
             // Measurement time for the active provider tab (Claude via cswap,
             // Gemini via agy): when usage was actually read, not when we last
-            // polled. OpenAI cards carry their own "Usage measured" hover, and
-            // System has no usage measurement.
+            // polled. OpenAI cards carry their own "Usage measured" hover.
             if let updated = headerUpdatedDate {
                 Text("Updated \(updated.formatted(date: .omitted, time: .shortened))")
                     .font(.system(size: 12.5))
@@ -525,9 +464,6 @@ struct PopoverView: View {
                     if trackClaude { store.refresh(force: true) }
                     if trackOpenAI { openai.refresh() }
                     if trackAgy { agy.refresh() }
-                    if trackSystem && selectedProvider == "system" {
-                        system.refresh()
-                    }
                 } label: {
                     headerIcon("arrow.clockwise.circle", enabled: !refreshBusy)
                 }

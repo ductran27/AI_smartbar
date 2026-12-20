@@ -39,7 +39,7 @@ import subprocess
 import threading
 import time
 
-from smartbar import presence_client, sysmon_runner
+from smartbar import presence_client
 from smartbar.core import (
     agy,
     codex,
@@ -48,7 +48,6 @@ from smartbar.core import (
     plan,
     portable,
     presence,
-    sysmon,
     tray_prefs,
 )
 from smartbar.core import update as update_core
@@ -185,7 +184,6 @@ class TrayController:
         self.recapture = RecapturePolicy()
         self.prefs = tray_prefs.normalize(prefs) if prefs is not None else tray_prefs.load()
         self.active_tab = "claude"
-        self.last_ai_tab = "claude"
 
         self.snapshot = None
         self.failures = 0
@@ -210,10 +208,6 @@ class TrayController:
         self.checking = False    # a manual update check is in flight
         self.check_result = ""   # its outcome, shown in the row for a while
         self.check_token = 0     # so a stale timer cannot clear a newer one
-
-        self.system = None       # latest System-tab payload, or None (off)
-        self._sysmon_fired = set()   # alert keys already notified (fire-once)
-        self._sysmon_busy = False    # a sysmon sample is in flight
 
     # --- tracker & status-bar preferences --------------------------------
 
@@ -270,14 +264,11 @@ class TrayController:
         provider = tray_prefs.resolve_status_provider(
             selection=self.status_provider_selection(),
             active_tab=self.active_tab,
-            last_ai_tab=self.last_ai_tab,
             enabled=enabled,
             with_data=with_data,
             worst_pct_by_provider=worst_by_provider,
         )
 
-        if provider == "system":
-            return [], "AI smartbar · System monitor"
         if provider == "agy":
             states = tray_prefs.agy_pill_states(agy_acct, scope)
         elif provider == "openai":
@@ -307,25 +298,19 @@ class TrayController:
             return False
         self.prefs["track"][provider] = bool(enabled)
         self.prefs = tray_prefs.save(self.prefs)
-        if not enabled:
-            if provider == "system":
-                self.system = None
-            elif self.snapshot is not None:
-                if provider == "claude":
-                    self.snapshot.accounts = []
-                elif provider == "openai":
-                    self.snapshot.openai = []
-                elif provider == "agy":
-                    self.snapshot.agy = []
+        if not enabled and self.snapshot is not None:
+            if provider == "claude":
+                self.snapshot.accounts = []
+            elif provider == "openai":
+                self.snapshot.openai = []
+            elif provider == "agy":
+                self.snapshot.agy = []
         self._repaint_status_bar()
         self.host.rebuild_menu()
         if self.host.has_panel and self.host.panel_visible():
             self.host.refresh_panel()
         if enabled:
-            if provider == "system":
-                self.sysmon_tick()
-            else:
-                self._start_fetch()
+            self._start_fetch()
         return True
 
     def set_status_provider(self, selection: str) -> None:
@@ -340,8 +325,6 @@ class TrayController:
 
     def set_active_tab(self, tab: str) -> None:
         self.active_tab = tab or "claude"
-        if self.active_tab in tray_prefs.AI_PROVIDERS:
-            self.last_ai_tab = self.active_tab
         if self.status_provider_selection() == tray_prefs.FOLLOW_TAB:
             self._repaint_status_bar()
 
@@ -667,132 +650,6 @@ class TrayController:
                 self.host.call_on_ui_thread(
                     self._set_action_error, f"Remove failed: {exc}")
             self._start_fetch()
-        threading.Thread(target=run, daemon=True).start()
-
-    # --- System tab -----------------------------------------------------
-
-    def sysmon_tick(self) -> None:
-        """One System-tab poll, scheduled by the host on its own timer.
-        Samples in a worker (the sample sleeps ~0.5 s, which must never
-        block the UI thread) and marshals the payload back."""
-        # Which hosts poll at all is the HOST's call (Windows has no honest
-        # sample yet — no per-process CPU column, no `ps` — so
-        # windows/tray.py simply never schedules this; see its note). A
-        # `sys.platform` check here broke this module's own rule and made
-        # every core test that drives a tick fail on the Windows CI leg.
-        if not sysmon.enabled() or not self.tracker_enabled("system"):
-            self.system = None
-            return
-        if self._sysmon_busy:
-            # A kill's re-tick can overlap the timer's tick; two concurrent
-            # background_tick() calls raced each other's state file.
-            return
-        self._sysmon_busy = True
-        threading.Thread(target=self._sysmon_fetch, daemon=True).start()
-
-    def _sysmon_fetch(self) -> None:
-        try:
-            payload = sysmon_runner.background_tick()
-        except Exception:                       # a probe hiccup is not fatal
-            log.exception("sysmon tick failed")
-            self._sysmon_busy = False
-            return
-        self._sysmon_busy = False
-        self.host.call_on_ui_thread(self._apply_system, payload)
-
-    def _apply_system(self, payload) -> None:
-        """UI thread: store the payload, fire any leftover notifications
-        (once per alert key, re-armed when the key disappears), and repaint
-        the panel if it is open on the System tab."""
-        self.system = payload
-        alerts = payload.get("alerts", [])
-        current = {a.get("key", a["title"]) for a in alerts}
-        for alert in alerts:
-            key = alert.get("key", alert["title"])
-            if key in self._sysmon_fired:
-                continue    # already notified for this exact situation
-            self._sysmon_fired.add(key)
-            self.host.notify(Alert(alert["title"], alert["body"]))
-        self._sysmon_fired &= current   # re-arm what cleared
-        if self.host.has_panel and self.host.panel_visible():
-            self.host.refresh_panel()
-
-    def on_kill(self, token: str) -> None:
-        """Confirmed kill: drop the row now (optimistic), signal in the
-        background through the one guarded runner, then re-tick — the truth
-        that restores the row if the kill was refused or failed. Mirrors
-        on_remove's shape."""
-        self.action_error = ""
-        if self.system is not None:
-            for group in ("leftovers", "busy"):
-                block = self.system.get(group)
-                if block:
-                    block["rows"] = [row for row in block["rows"]
-                                     if row.get("token") != token]
-        if self.host.has_panel and self.host.panel_visible():
-            self.host.refresh_panel()
-
-        def run():
-            try:
-                ok, error = sysmon_runner.kill(token)
-            except Exception as exc:
-                # A runner exception (a probe hiccup, a platform gap) used
-                # to kill this thread silently: no error shown, the row
-                # optimistically gone while the process lived, no re-tick.
-                log.exception("kill failed unexpectedly")
-                ok, error = False, f"{type(exc).__name__}: {exc}"
-            if not ok:
-                self.host.call_on_ui_thread(self._set_action_error,
-                                            f"Kill failed: {error}")
-            self.host.call_on_ui_thread(self.sysmon_tick)
-        threading.Thread(target=run, daemon=True).start()
-
-    def on_kill_junk(self) -> None:
-        """Kill all safe orphaned junk trees in the System tab, optimistically
-        removing them and re-ticking afterwards."""
-        self.action_error = ""
-        if self.system is not None:
-            leftovers = self.system.get("leftovers")
-            if leftovers:
-                safe = set(leftovers.get("junkTokens") or [])
-                if safe:
-                    leftovers["rows"] = [row for row in leftovers.get("rows", [])
-                                         if row.get("token") not in safe]
-                    leftovers["junkTokens"] = []
-        if self.host.has_panel and self.host.panel_visible():
-            self.host.refresh_panel()
-
-        def run():
-            try:
-                ok, _killed, error = sysmon_runner.kill_all_junk()
-            except Exception as exc:
-                log.exception("kill junk failed unexpectedly")
-                ok, error = False, f"{type(exc).__name__}: {exc}"
-            if not ok:
-                self.host.call_on_ui_thread(self._set_action_error,
-                                            f"Clean failed: {error}")
-            self.host.call_on_ui_thread(self.sysmon_tick)
-        threading.Thread(target=run, daemon=True).start()
-
-    def on_toggle_autokill(self, enabled: bool) -> None:
-        """Persist the System tab auto-kill toggle and update local state."""
-        self.action_error = ""
-        if self.system is not None:
-            leftovers = self.system.get("leftovers")
-            if leftovers is not None:
-                leftovers["autoKill"] = bool(enabled)
-        self.host.rebuild_menu()
-        if self.host.has_panel and self.host.panel_visible():
-            self.host.refresh_panel()
-
-        def run():
-            try:
-                sysmon_runner.save_autokill_override(bool(enabled))
-            except Exception as exc:
-                log.exception("auto-kill toggle failed")
-                self.host.call_on_ui_thread(self._set_action_error,
-                                            f"Auto-kill toggle failed: {exc}")
-            self.host.call_on_ui_thread(self.sysmon_tick)
         threading.Thread(target=run, daemon=True).start()
 
     def _set_action_error(self, message: str) -> None:

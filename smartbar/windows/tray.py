@@ -421,13 +421,6 @@ class Tray(PanelTray):
             self.root.after(int(presence.interval()) * 1000,
                             self._presence_tick)
 
-    # No System tab on Windows, so no sysmon tick is scheduled here: the
-    # probe has no honest Windows sample yet (no per-process CPU column, no
-    # `ps`), and the tab used to appear with fabricated zeros ("0 cores ·
-    # 0 GB · load 0.0"). No tab beats a fake one. controller.system stays
-    # None, which is exactly what hides the tab in popover_layout — the
-    # decision lives in this host, not in the platform-agnostic controller.
-
 
 def _noop(icon, item):
     """Placeholder action for a disabled/informational menu row.
@@ -538,7 +531,6 @@ def main():
     root.after(tray.interval * 1000, tray._tick)
     if presence.enabled():
         root.after(int(presence.interval()) * 1000, tray._presence_tick)
-    # (no sysmon tick on Windows — see the note at the end of Tray)
     # pystray's Icon.run() is only main-thread-mandatory on macOS, so here
     # it runs on its own worker thread while root.mainloop() owns the main
     # thread and every tk widget.

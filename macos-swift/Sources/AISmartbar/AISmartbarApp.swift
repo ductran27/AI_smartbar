@@ -9,15 +9,14 @@ import SwiftUI
 struct AISmartbarApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     // Only the stores the menu-bar label can display are observed here: an
-    // App-level @StateObject re-runs the scene on publish, so SystemStatus
-    // (1 s live stream while open) and PlanStatus stay plain non-observed
-    // references — PopoverView observes them itself.
+    // App-level @StateObject re-runs the scene on publish, so PlanStatus and
+    // WarmupStatus stay plain non-observed references — PopoverView observes
+    // them itself.
     @StateObject private var store = UsageStore()
     @StateObject private var updates = UpdateStatus()
     @StateObject private var openai = OpenAIStatus()
     @StateObject private var agy = AgyStatus()
     private let plans = PlanStatus()
-    private let system = SystemStatus()
     private let warmup = WarmupStatus()
 
     // Optional menu-bar text label — off by default (see AppOptionsMenu's
@@ -28,18 +27,15 @@ struct AISmartbarApp: App {
     @AppStorage(TrackerPreference.menuBarProviderKey) private var menuBarProvider = "claude"
     @AppStorage(TrackerPreference.agyMenuBarScopeKey) private var agyMenuBarScope = TrackerPreference.agyScopeWorst
     @AppStorage(TrackerPreference.providerTabKey) private var providerTab = "claude"
-    @AppStorage(TrackerPreference.lastAIProviderKey) private var lastAIProviderTab = "claude"
     @AppStorage(TrackerPreference.trackClaudeKey) private var trackClaude = true
     @AppStorage(TrackerPreference.trackOpenAIKey) private var trackOpenAI = true
     @AppStorage(TrackerPreference.trackAgyKey) private var trackAgy = true
-    @AppStorage(TrackerPreference.trackSystemKey) private var trackSystem = true
 
     private var activeMenuBarProvider: String {
         var enabled = Set<String>()
         if trackClaude { enabled.insert("claude") }
         if trackOpenAI && !openai.envDisabled { enabled.insert("openai") }
         if trackAgy && !agy.envDisabled { enabled.insert("agy") }
-        if trackSystem && !system.envDisabled { enabled.insert("system") }
         var withData = Set<String>()
         var worstPctByProvider: [String: Double] = [:]
         if let acct = store.snapshot?.activeAccount {
@@ -59,7 +55,6 @@ struct AISmartbarApp: App {
         return TrackerPreference.resolveMenuBarProvider(
             selection: menuBarProvider,
             activeTab: providerTab,
-            lastAITab: lastAIProviderTab,
             enabled: enabled,
             withData: withData,
             worstPctByProvider: worstPctByProvider)
@@ -97,7 +92,6 @@ struct AISmartbarApp: App {
                 .environmentObject(plans)
                 .environmentObject(openai)
                 .environmentObject(agy)
-                .environmentObject(system)
                 .environmentObject(warmup)
         } label: {
             let provider = activeMenuBarProvider
@@ -106,14 +100,10 @@ struct AISmartbarApp: App {
                 switch provider {
                 case "openai": return openai.accessibilitySummary
                 case "agy": return agy.accessibilitySummary
-                case "system": return "AI smartbar: System monitor"
                 default: return store.accessibilitySummary
                 }
             }()
             let baseTooltip: String = {
-                if provider == "system" {
-                    return "AI smartbar · System monitor"
-                }
                 var entries: [(provider: String, title: String, tooltip: String)] = []
                 if trackClaude && (provider == "claude" || store.snapshot?.activeAccount != nil) {
                     entries.append(("claude", "Claude", store.tooltipSummary))
@@ -153,8 +143,6 @@ struct AISmartbarApp: App {
                 case "agy":
                     return agy.menuBarText(mode: menuBarLabel, source: menuBarSource,
                                            scope: agyMenuBarScope)
-                case "system":
-                    return ""
                 default:
                     return store.menuBarText(mode: menuBarLabel, source: menuBarSource)
                 }
@@ -164,7 +152,6 @@ struct AISmartbarApp: App {
                 case "openai": return openai.menuBarStatus(source: menuBarSource)
                 case "agy": return agy.menuBarStatus(source: menuBarSource,
                                                      scope: agyMenuBarScope)
-                case "system": return nil
                 default: return store.menuBarStatus(source: menuBarSource)
                 }
             }()
@@ -177,7 +164,7 @@ struct AISmartbarApp: App {
             }()
             let statusIcon = MenuBarIcon.composed(
                 provider: provider,
-                pills: provider == "system" ? nil : pillIcon,
+                pills: pillIcon,
                 badged: !updates.pendingVersion.isEmpty)
             HStack(spacing: 3) {
                 Image(nsImage: statusIcon)

@@ -1,5 +1,5 @@
-// Four small marks — the claude, openai and system tab marks and the
-// card's warn — drawn from Path geometry rather than SF Symbols. SF Symbols exist only on
+// Small marks — the claude, openai and agy tab marks and the card's
+// warn — drawn from Path geometry rather than SF Symbols. SF Symbols exist only on
 // macOS, and every one of these marks also has to run through Linux's
 // cairo painter (popover_draw._draw_glyph, one drawing function per kind);
 // reaching for an SF Symbol here and a hand-picked cairo path there is
@@ -34,26 +34,9 @@ struct ProviderMark: View {
         switch kind {
         case "openai": return openAIPath(size: size)
         case "agy": return agyArchPath(size: size)
-        case "system": return systemPath(size: size)
         case "warn": return warnOutlinePath(size: size)
         default: return Path()
         }
-    }
-
-    // MARK: - system — a pulse line (mirror of popover_draw._draw_system).
-    // A flat baseline with one spike, reading as an activity/heartbeat
-    // trace: the System tab shows how hard the machine is working.
-
-    private func systemPath(size: CGFloat) -> Path {
-        var path = Path()
-        let cx = size / 2, cy = size / 2
-        path.move(to: CGPoint(x: cx - size * 0.46, y: cy))
-        path.addLine(to: CGPoint(x: cx - size * 0.20, y: cy))
-        path.addLine(to: CGPoint(x: cx - size * 0.06, y: cy - size * 0.34))
-        path.addLine(to: CGPoint(x: cx + size * 0.10, y: cy + size * 0.30))
-        path.addLine(to: CGPoint(x: cx + size * 0.22, y: cy))
-        path.addLine(to: CGPoint(x: cx + size * 0.46, y: cy))
-        return path
     }
 
     /// Everything drawn with `.fill()` — solid marks read as "presence"

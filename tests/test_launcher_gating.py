@@ -1,5 +1,5 @@
-"""The launcher honours the kill switches and rejects malformed flag values
-instead of falling through to the GUI (audit B2).
+"""The launcher rejects malformed flag values instead of falling through to
+the GUI (audit B2).
 
 Everything here drives bin/ai-smartbar as a subprocess, exactly as Swift,
 the agents and the installers do.
@@ -23,31 +23,6 @@ def run_cli(args, env_extra=None, timeout=30):
     return subprocess.run(
         [sys.executable, os.path.join(REPO, "bin", "ai-smartbar"), *args],
         capture_output=True, text=True, env=env, cwd=REPO, timeout=timeout)
-
-
-class TestSysmonOffIsRealEverywhere(unittest.TestCase):
-    """README: SMARTBAR_SYSMON=off 'hides the System tab and skips every
-    sample, stream and kill'. Before this, only the painted trays checked."""
-
-    ENV = {"SMARTBAR_SYSMON": "off", "SMARTBAR_SYSMON_KILL": "off"}
-
-    def test_sysmon_json_reports_disabled_without_sampling(self):
-        proc = run_cli(["--sysmon", "--json"], self.ENV)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        payload = json.loads(proc.stdout)
-        self.assertEqual(payload, {"disabled": True})
-
-    def test_sysmon_stream_exits_immediately(self):
-        proc = run_cli(["--sysmon", "--stream"], self.ENV, timeout=15)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(proc.stdout, "")
-
-    def test_kill_is_refused(self):
-        proc = run_cli(["--kill", "1:1"], self.ENV)
-        self.assertEqual(proc.returncode, 1)
-        result = json.loads(proc.stdout)
-        self.assertFalse(result["ok"])
-        self.assertIn("off", result["error"])
 
 
 class TestEmptyFlagValuesNeverReachTheGui(unittest.TestCase):

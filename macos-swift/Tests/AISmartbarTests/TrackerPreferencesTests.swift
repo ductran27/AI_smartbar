@@ -6,7 +6,7 @@ import XCTest
 final class TrackerPreferencesTests: XCTestCase {
     func testCanDisableBlocksLastEnabledTracker() {
         XCTAssertTrue(TrackerPreference.canDisable(
-            "system", enabled: ["claude", "system"]))
+            "agy", enabled: ["claude", "agy"]))
         XCTAssertFalse(TrackerPreference.canDisable(
             "claude", enabled: ["claude"]))
         // Already disabled tracker can always remain disabled.
@@ -15,46 +15,38 @@ final class TrackerPreferencesTests: XCTestCase {
     }
 
     func testResolveMenuBarProviderHonoursExplicitSelection() {
-        let enabled: Set<String> = ["claude", "openai", "agy", "system"]
+        let enabled: Set<String> = ["claude", "openai", "agy"]
         XCTAssertEqual(
             TrackerPreference.resolveMenuBarProvider(
-                selection: "agy", activeTab: "claude",
-                lastAITab: "claude", enabled: enabled),
+                selection: "agy", activeTab: "claude", enabled: enabled),
             "agy")
         XCTAssertEqual(
             TrackerPreference.resolveMenuBarProvider(
-                selection: "openai", activeTab: "agy",
-                lastAITab: "agy", enabled: enabled),
+                selection: "openai", activeTab: "agy", enabled: enabled),
             "openai")
     }
 
-    func testResolveMenuBarProviderFollowsSelectedAndKeepsLastAIOnSystemTab() {
-        let enabled: Set<String> = ["claude", "openai", "agy", "system"]
+    func testResolveMenuBarProviderFollowsSelectedTab() {
+        let enabled: Set<String> = ["claude", "openai", "agy"]
         XCTAssertEqual(
             TrackerPreference.resolveMenuBarProvider(
                 selection: TrackerPreference.followTab, activeTab: "agy",
-                lastAITab: "claude", enabled: enabled),
+                enabled: enabled),
             "agy")
-        // Viewing System keeps the last AI provider in the menu bar.
+        // A tab whose tracker is off falls back to the first enabled provider.
         XCTAssertEqual(
             TrackerPreference.resolveMenuBarProvider(
-                selection: TrackerPreference.followTab, activeTab: "system",
-                lastAITab: "agy", enabled: enabled),
-            "agy")
+                selection: TrackerPreference.followTab, activeTab: "agy",
+                enabled: ["openai"]),
+            "openai")
     }
 
     func testResolveMenuBarProviderFallsBackWhenSelectionDisabled() {
         XCTAssertEqual(
             TrackerPreference.resolveMenuBarProvider(
                 selection: "claude", activeTab: "claude",
-                lastAITab: "claude", enabled: ["openai", "agy"],
-                withData: ["agy"]),
+                enabled: ["openai", "agy"], withData: ["agy"]),
             "agy")
-        XCTAssertEqual(
-            TrackerPreference.resolveMenuBarProvider(
-                selection: "claude", activeTab: "system",
-                lastAITab: "claude", enabled: ["system"]),
-            "system")
     }
 
     func testGeminiTwinPillStatesAndMenuBarReadout() {
@@ -91,15 +83,6 @@ final class TrackerPreferencesTests: XCTestCase {
         XCTAssertEqual(acct.menuBarLabelStatus(source: "7d"), .yellow)
     }
 
-    func testProviderMarkImagesAreCachedTemplateImages() {
-        for kind in ["claude", "openai", "agy", "system"] {
-            let img = MenuBarIcon.providerMarkImage(for: kind)
-            XCTAssertTrue(img.isTemplate)
-            XCTAssertGreaterThan(img.size.width, 0)
-            XCTAssertEqual(img.size.height, MenuBarIcon.pillHeight)
-        }
-    }
-
     func testComposedStatusIconCombinesMarkAndTwinPillsInSingleImage() {
         let pills = MenuBarIcon.image(for: [(0.40, .green), (0.75, .low)])
         let combined = MenuBarIcon.composed(provider: "agy", pills: pills, badged: false)
@@ -116,18 +99,14 @@ final class TrackerPreferencesTests: XCTestCase {
         XCTAssertFalse(badged.isTemplate)
         XCTAssertEqual(badged.size.width, combined.size.width + MenuBarIcon.badgeDiameter)
         XCTAssertFalse(combined === badged)
-
-        let systemOnly = MenuBarIcon.composed(provider: "system", pills: nil, badged: false)
-        XCTAssertTrue(systemOnly.isTemplate)
     }
 
     func testResolveMenuBarProviderLowestQuotaPicksMostConstrainedEnabledAI() {
-        let enabled: Set<String> = ["claude", "openai", "agy", "system"]
+        let enabled: Set<String> = ["claude", "openai", "agy"]
         XCTAssertEqual(
             TrackerPreference.resolveMenuBarProvider(
                 selection: TrackerPreference.lowestQuota,
                 activeTab: "claude",
-                lastAITab: "claude",
                 enabled: enabled,
                 withData: ["claude", "agy"],
                 worstPctByProvider: ["claude": 42, "agy": 81]),
@@ -138,8 +117,7 @@ final class TrackerPreferencesTests: XCTestCase {
             TrackerPreference.resolveMenuBarProvider(
                 selection: TrackerPreference.lowestQuota,
                 activeTab: "claude",
-                lastAITab: "claude",
-                enabled: ["claude", "system"],
+                enabled: ["claude"],
                 withData: ["claude", "agy"],
                 worstPctByProvider: ["claude": 42, "agy": 95]),
             "claude")

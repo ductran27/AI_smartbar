@@ -6,10 +6,8 @@ enum TrackerPreference {
     static let trackClaudeKey = "trackClaude"
     static let trackOpenAIKey = "trackOpenAI"
     static let trackAgyKey = "trackAgy"
-    static let trackSystemKey = "trackSystem"
 
     static let menuBarProviderKey = "menuBarProvider"
-    static let lastAIProviderKey = "lastAIProviderTab"
     static let providerTabKey = "providerTab"
     static let agyMenuBarScopeKey = "agyMenuBarScope"
 
@@ -18,8 +16,7 @@ enum TrackerPreference {
     static let agyScopeWorst = "worst"
     static let agyScopeGemini = "gemini"
     static let agyScopeClaude = "3p"
-    static let aiProviders = ["claude", "openai", "agy"]
-    static let allTrackers = ["claude", "openai", "agy", "system"]
+    static let providers = ["claude", "openai", "agy"]
 
     /// Reads a boolean tracker preference, defaulting to `true` when unset.
     static func isEnabled(_ key: String, defaults: UserDefaults = .standard) -> Bool {
@@ -40,27 +37,24 @@ enum TrackerPreference {
         !enabled.contains(tracker) || enabled.count > 1
     }
 
-    /// Resolves which provider ("claude" | "openai" | "agy" | "system") drives
-    /// the menu-bar icon, optional readout text, and hover tooltip.
+    /// Resolves which provider ("claude" | "openai" | "agy") drives the
+    /// menu-bar icon, optional readout text, and hover tooltip.
     ///
-    /// - `"follow"` tracks `activeTab` when it is an enabled AI provider, else
-    ///   `lastAITab` when enabled (so viewing the System tab keeps the last AI
-    ///   quota meter in the menu bar instead of blanking it).
-    /// - `"lowest"` picks whichever enabled AI provider currently has the
-    ///   highest usage percentage (lowest remaining quota), falling back to
-    ///   `activeTab`/`lastAITab` or the first enabled AI provider with data.
+    /// - `"follow"` tracks `activeTab` when it is an enabled provider.
+    /// - `"lowest"` picks whichever enabled provider currently has the highest
+    ///   usage percentage (lowest remaining quota), falling back to
+    ///   `activeTab` when it has data.
     /// - Explicit selection ("claude" / "openai" / "agy") wins when enabled.
-    /// - If the chosen provider is disabled, falls back to the first enabled AI
-    ///   provider with data, then the first enabled AI provider, then "system".
+    /// - Otherwise falls back to the first enabled provider with data, then
+    ///   the first enabled provider, then "claude".
     static func resolveMenuBarProvider(
         selection: String,
         activeTab: String,
-        lastAITab: String,
         enabled: Set<String>,
         withData: Set<String> = [],
         worstPctByProvider: [String: Double] = [:]
     ) -> String {
-        let enabledAI = aiProviders.filter { enabled.contains($0) }
+        let enabledAI = providers.filter { enabled.contains($0) }
         if selection == lowestQuota {
             var bestProvider: String?
             var bestPct: Double = -1
@@ -74,22 +68,15 @@ enum TrackerPreference {
             if enabledAI.contains(activeTab), withData.contains(activeTab) {
                 return activeTab
             }
-            if enabledAI.contains(lastAITab), withData.contains(lastAITab) {
-                return lastAITab
-            }
         } else if selection == followTab {
             if enabledAI.contains(activeTab) { return activeTab }
-            if enabledAI.contains(lastAITab) { return lastAITab }
         } else if enabledAI.contains(selection) {
             return selection
         }
         if let firstWithData = enabledAI.first(where: { withData.contains($0) }) {
             return firstWithData
         }
-        if let firstAI = enabledAI.first {
-            return firstAI
-        }
-        return enabled.contains("system") ? "system" : "claude"
+        return enabledAI.first ?? "claude"
     }
 
     /// Combines hover tooltips across all enabled AI providers when more than

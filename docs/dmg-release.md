@@ -123,7 +123,7 @@ handles each:
 - **The account / usage cards** come straight from the user's own **`cswap`**
   (`claude-swap`), which the app finds at `~/.local/bin/cswap` — no checkout
   required. This is the app's core, and it works in a DMG copy as-is.
-- **The System tab, the OpenAI card and account removal** shell out to
+- **The OpenAI and Gemini cards and account removal** shell out to
   `bin/ai-smartbar`. A DMG copy has no clone for it to live in, so
   `install/package-dmg.sh` **bundles a copy** of `bin/ai-smartbar` + the
   `smartbar/` package into `AI_smartbar.app/Contents/Resources/backend`.

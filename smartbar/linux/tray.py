@@ -60,7 +60,7 @@ from gi.repository import AyatanaAppIndicator3 as AppIndicator
 from gi.repository import GLib, Gtk
 
 from smartbar import __version__, presence_client
-from smartbar.core import cswap, paths, portable, presence, sysmon
+from smartbar.core import cswap, paths, portable, presence
 from smartbar.core.panel_tray import SEPARATOR, PanelTray
 from smartbar.paint.tray_icon import render_pills
 
@@ -374,19 +374,6 @@ def main():
         if presence.enabled():
             GLib.timeout_add_seconds(int(presence.interval()),
                                      tray._presence_tick)
-        if sysmon.enabled():
-            # Machine vitals + leftover processes on their own cadence; the
-            # tick samples in a worker so it never blocks the GTK loop.
-            tray.controller.sysmon_tick()
-
-            def _sysmon_tick():
-                try:
-                    tray.controller.sysmon_tick()
-                except Exception:
-                    # A raising GLib callback cancels its timer for good.
-                    log.exception("sysmon tick failed")
-                return True
-            GLib.timeout_add_seconds(sysmon.interval(), _sysmon_tick)
         Gtk.main()
     except Exception:
         # The installer starts this detached with stderr discarded; without

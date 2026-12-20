@@ -10,7 +10,6 @@ Mirrors PopoverView.swift + AccountCardView.swift + MetricBarRow.swift.
 """
 from __future__ import annotations
 
-import sys
 from datetime import datetime, timezone
 
 from smartbar.core import model
@@ -21,8 +20,6 @@ from smartbar.core.reset_countdown_format import prefers_24_hour_clock
 NO_ACCOUNTS = ("No accounts yet — sign in to Claude Code and it will be "
                "registered automatically")
 UNREGISTERED = "Current login isn't registered — adding it automatically"
-# The System tab's vitals card names the machine it measures.
-MACHINE_TITLE = "This Mac" if sys.platform == "darwin" else "This computer"
 
 
 def pin_origin(workareas, size, margin):
@@ -495,296 +492,10 @@ def _card_body(shapes, hits, s, account, top, now, inner_l, inner_r,
         _bar(shapes, s, bar_l, bar_top, bar_w, metric, now)
 
 
-# --- System tab (machine vitals + process rows) ----------------------------
-
-_KIND_COLORS = {
-    "junk": "critical", "hot": "yellow", "session": "green",
-    "idle": "gray", "system": "gray",
-}
-
-
-def _kind_ink(s, kind):
-    """The chip label ink for a process kind — reusing the status ramp so the
-    System tab introduces no new colour vocabulary (junk reads critical, a
-    session reads green, everything neutral is tertiary)."""
-    name = _KIND_COLORS.get(kind, "gray")
-    return s.status_rgba(name) if name != "gray" else s.text_tertiary
-
-
-def _metric_line(shapes, s, inner_l, inner_r, y, label, caption, value):
-    """The label/caption/value line a vitals row shares with a metric row:
-    bold label left, secondary caption in the middle, mono value right."""
-    label_cy = y + t.ROW_LABEL_H / 2
-    shapes.append(t.Label(inner_l, label_cy, label, size=t.SIZE_ROW_LABEL,
-                          bold=True, color=s.text, max_width=t.LABEL_W))
-    shapes.append(t.Label(inner_r, label_cy, value, size=t.SIZE_ROW_VALUE,
-                          bold=True, mono=True, anchor="right", color=s.text))
-    if caption:
-        cap_l = inner_l + t.LABEL_W + t.BAR_GAP
-        cap_w = (inner_r - t.VALUE_PCT_W - t.BAR_GAP) - cap_l
-        shapes.append(t.Label(cap_l, label_cy, caption, size=t.SIZE_ROW_VALUE,
-                              color=s.text_secondary, max_width=cap_w))
-
-
-def _column_strip(shapes, s, x, y, w, values, height, gap):
-    """A row of value columns (per-core CPU, or the minute history): a track
-    box per column, and a fill box rising from the bottom in the used-ramp
-    colour of that column's own value. A None value (a missing history
-    minute) draws the track only — an honest gap, not a smear."""
-    count = len(values)
-    if count == 0:
-        return
-    col_w = max(1.0, (w - (count - 1) * gap) / count)
-    for index, value in enumerate(values):
-        cx = x + index * (col_w + gap)
-        shapes.append(t.Box(cx, y, col_w, height, radius=2.0,
-                            fill=s.bar_track))
-        if value is None:
-            continue
-        fill_h = max(0.0, min(100.0, value)) / 100.0 * height
-        if fill_h > 0:
-            shapes.append(t.Box(cx, y + height - fill_h, col_w, fill_h,
-                                radius=2.0,
-                                fill=s.status_rgba(model.color(value))))
-
-
-def _ramp_stops(s):
-    """The vertical used-ramp as gradient stops, offset 0 at the bottom (value
-    0) to 1 at the top (value 100). Built from the SAME thresholds and colours
-    the bars use (model.color), so a trend's height reads in exactly the ink a
-    bar of that value would — green climbing to amber to red. The ramp is
-    capped at critical: "full" purple is a discrete "limit spent" state for an
-    account pill, not a band a CPU/memory line passes through on its way up."""
-    yellow = model.yellow_threshold() / 100.0
-    low = model.low_threshold() / 100.0
-    red = model.red_threshold() / 100.0
-    return [(0.0, s.status_rgba("green")), (yellow, s.status_rgba("yellow")),
-            (low, s.status_rgba("low")), (red, s.status_rgba("critical")),
-            (1.0, s.status_rgba("critical"))]
-
-
-def _history_area(shapes, s, x, y, w, values, height):
-    """A 60-minute trend as an Area chart (see t.Area / popover_theme's System
-    note): the used-ramp gradient under a stroked top edge, on a track panel.
-    Shared by the CPU and memory histories so they are the one chart twice."""
-    shapes.append(t.Area(x, y, w, height, list(values), _ramp_stops(s),
-                         s.bar_track))
-
-
-def _vitals_card(shapes, s, system, top):
-    """The "This Mac" card: CPU total over a per-core strip, then two 60-minute
-    trend charts — CPU history and memory — the machine's context for reading
-    the process lists below."""
-    left, right = t.PAD, t.WIDTH - t.PAD
-    inner_l, inner_r = left + t.CARD_PAD_H, right - t.CARD_PAD_H
-    inner_w = inner_r - inner_l
-    cpu, mem = system["cpu"], system["mem"]
-    cpu_block = t.ROW_LABEL_H + t.ROW_LABEL_GAP + t.SYS_CORES_H
-    hist_block = t.ROW_LABEL_H + t.ROW_LABEL_GAP + t.SYS_HIST_H
-    # Memory is now its own trend chart, the same height as the CPU history —
-    # the two read as a matched pair rather than a chart over a lone bar.
-    mem_block = t.ROW_LABEL_H + t.ROW_LABEL_GAP + t.SYS_HIST_H
-    height = (t.CARD_PAD_V * 2 + t.CARD_HEADER_H + t.CARD_INNER_GAP
-              + cpu_block + t.ROW_GAP + hist_block + t.ROW_GAP + mem_block)
-    shapes.append(t.Box(left, top, right - left, height, radius=t.CARD_RADIUS,
-                        fill=s.card_bg, stroke=s.card_border, line_width=1.0))
-
-    head_cy = top + t.CARD_PAD_V + t.CARD_HEADER_H / 2
-    shapes.append(t.Dot(inner_l + t.DOT_R, head_cy, t.DOT_R,
-                        s.status_rgba(model.color(cpu["pct"]))))
-    title_l = inner_l + t.DOT_R * 2 + 8
-    shapes.append(t.Label(title_l, head_cy, MACHINE_TITLE, size=t.SIZE_EMAIL,
-                          bold=True, color=s.text))
-    cap_l = title_l + t.text_width(MACHINE_TITLE, t.SIZE_EMAIL, bold=True) + 8
-    shapes.append(t.Label(cap_l, head_cy, system["machine"]["caption"],
-                          size=t.SIZE_CAPTION, color=s.text_tertiary,
-                          max_width=inner_r - cap_l))
-
-    y = top + t.CARD_PAD_V + t.CARD_HEADER_H + t.CARD_INNER_GAP
-    _metric_line(shapes, s, inner_l, inner_r, y, "CPU", cpu["caption"],
-                 f"{cpu['pct']}%")
-    _column_strip(shapes, s, inner_l, y + t.ROW_LABEL_H + t.ROW_LABEL_GAP,
-                  inner_w, cpu["cores"], t.SYS_CORES_H, t.SYS_CORE_GAP)
-
-    y += cpu_block + t.ROW_GAP
-    hist = system["history"]
-    _metric_line(shapes, s, inner_l, inner_r, y, "60 min", hist["peakText"],
-                 f"{hist['lastPct']}%")
-    _history_area(shapes, s, inner_l, y + t.ROW_LABEL_H + t.ROW_LABEL_GAP,
-                  inner_w, hist["pct"], t.SYS_HIST_H)
-
-    y += hist_block + t.ROW_GAP
-    # Memory shows its GB caption and current %, with the 60-minute trend
-    # under it — the same chart as CPU history, so the two sit as a pair. The
-    # current reading is the row's own %, not the last minute's sample.
-    mem_hist = mem.get("history", {}).get("pct", [])
-    _metric_line(shapes, s, inner_l, inner_r, y, "MEM", mem["caption"],
-                 f"{round(mem['pct'])}%")
-    _history_area(shapes, s, inner_l, y + t.ROW_LABEL_H + t.ROW_LABEL_GAP,
-                  inner_w, mem_hist, t.SYS_HIST_H)
-    return height
-
-
-def _proc_row(shapes, hits, s, row, top, inner_l, inner_r, hover, confirm,
-              tall=False):
-    """One process row. A one-line row (Busy) is: kind chip · name · meta,
-    with a ✕ on hover. A `tall` row (Leftovers) gives the name+meta their own
-    line and puts the sub (pid · profile) on a second line below, so a long
-    name and a long identifier both fit without fighting over one line. A
-    killable row under the pointer reveals a ✕ that arms an in-row "Kill …?
-    [Kill] [Keep]" confirm (the account-removal affordance, reused)."""
-    token = row["token"]
-    killable = row.get("killable", True)
-    row_h = t.SYS_ROW_TALL if tall else t.SYS_ROW_H
-    row_cy = top + row_h / 2
-    line1 = (top + 13) if tall else row_cy
-    # Whole-row hover region, appended first so the ✕/buttons win hit-testing.
-    hits.append(t.Hit(f"row:{token}", inner_l, top, inner_r - inner_l, row_h))
-
-    if confirm == token and killable:
-        question = f"Kill {row['name']}?"
-        keep_l = _button(shapes, hits, s, "cancel-kill", inner_r, row_cy,
-                         "Keep", hover=hover, tooltip="Leave it running")
-        kill_l = _button(shapes, hits, s, f"confirm-kill:{token}", keep_l - 7,
-                         row_cy, "Kill", hover=hover, danger=True,
-                         tooltip="Send SIGTERM, then SIGKILL if it ignores it")
-        shapes.append(t.Label(inner_l, row_cy, question, size=t.SIZE_ROW_LABEL,
-                              bold=True, color=s.text,
-                              max_width=kill_l - 10 - inner_l, mode="middle"))
-        return
-
-    chip_w = t.PROC_KIND_W
-    shapes.append(t.Box(inner_l, line1 - t.CHIP_H / 2, chip_w, t.CHIP_H,
-                        radius=t.CHIP_H / 2, fill=s.button_disabled))
-    shapes.append(t.Label(inner_l + chip_w / 2, line1, row["kind"],
-                          size=t.SIZE_CHIP, anchor="center",
-                          color=_kind_ink(s, row["kind"])))
-    name_l = inner_l + chip_w + 8
-    on_row = hover in (f"row:{token}", f"kill:{token}")
-    # mono=True — the label below is DRAWN mono; the regular-face estimate
-    # ran ~8% short and the name's truncation edge overlapped the meta.
-    meta_w = t.text_width(row["meta"], t.SIZE_CAPTION, mono=True)
-    shapes.append(t.Label(inner_r, line1, row["meta"], size=t.SIZE_CAPTION,
-                          mono=True, anchor="right", color=s.text_secondary))
-    avail_r = inner_r - meta_w - 10
-    # Reserve the ✕ gutter for EVERY killable row, hovered or not, so the
-    # name's truncation width never changes the instant the pointer arrives
-    # (the account-card fix at label_r above; FINDING 4). Only the glyph and
-    # its hit are gated on hover.
-    if killable:
-        cx = avail_r - t.REMOVE_HIT / 2
-        avail_r -= t.REMOVE_HIT + 7
-        if on_row:
-            shapes.append(t.Glyph("close", cx, line1, t.REMOVE_ICON,
-                                  s.text if hover == f"kill:{token}"
-                                  else s.text_tertiary))
-            hits.append(t.Hit(f"kill:{token}", cx - t.REMOVE_HIT / 2,
-                              line1 - t.REMOVE_HIT / 2, t.REMOVE_HIT,
-                              t.REMOVE_HIT, tooltip=f"Kill {row['name']}"))
-    sub = row.get("sub") or ""
-    if tall:
-        # Name+meta on line 1 (the name gets the whole width up to the ✕/
-        # meta), the sub on its own line below in tertiary ink.
-        shapes.append(t.Label(name_l, line1, row["name"],
-                              size=t.SIZE_ROW_LABEL, color=s.text,
-                              max_width=avail_r - name_l, mode="middle"))
-        if sub:
-            shapes.append(t.Label(name_l, top + 28, sub, size=t.SIZE_CAPTION,
-                                  color=s.text_tertiary,
-                                  max_width=inner_r - name_l))
-        return
-    # One-line row: a short sub (e.g. "×4") folds into the name as one label
-    # so the fold count can never be truncated to "…" on its own by a
-    # width estimate that disagrees with the renderer's measurement.
-    name_text = f"{row['name']}   {sub}" if sub else row["name"]
-    shapes.append(t.Label(name_l, line1, name_text, size=t.SIZE_ROW_LABEL,
-                          color=s.text, max_width=avail_r - name_l,
-                          mode="middle"))
-
-
-def _proc_card(shapes, hits, s, title, caption, block, top, hover, confirm,
-               foot="", tall=False,
-               empty="Nothing left behind — every orphan is gone."):
-    """A card of process rows (Leftovers or Busy), with a header chip and an
-    optional foot line. Leftover rows are `tall` (two lines: name+meta, then
-    the pid/profile sub); Busy rows are single-line. `empty` is the card's
-    own no-rows line — the Busy card used to borrow the Leftovers wording
-    ("every orphan is gone") on an idle machine."""
-    left, right = t.PAD, t.WIDTH - t.PAD
-    inner_l, inner_r = left + t.CARD_PAD_H, right - t.CARD_PAD_H
-    rows = block.get("rows", [])
-    row_h = t.SYS_ROW_TALL if tall else t.SYS_ROW_H
-    body = len(rows) * row_h if rows else t.STATE_ROW_H
-    foot_h = (t.CARD_INNER_GAP + t.STATE_LINE_H) if foot else 0
-    height = (t.CARD_PAD_V * 2 + t.CARD_HEADER_H + t.CARD_INNER_GAP
-              + body + foot_h)
-    shapes.append(t.Box(left, top, right - left, height, radius=t.CARD_RADIUS,
-                        fill=s.card_bg, stroke=s.card_border, line_width=1.0))
-
-    head_cy = top + t.CARD_PAD_V + t.CARD_HEADER_H / 2
-    shapes.append(t.Label(inner_l, head_cy, title, size=t.SIZE_EMAIL,
-                          bold=True, color=s.text))
-    cap_l = inner_l + t.text_width(title, t.SIZE_EMAIL, bold=True) + 8
-    # The chip is drawn first (from the right) so the caption's truncation
-    # width is the REAL gap to it, not a guessed reserve that let a wide
-    # "N burning · X cores" chip overrun the caption (found in preview).
-    chip = block.get("chip", "")
-    caption_r = inner_r
-    if chip:
-        chip_w = t.text_width(chip, t.SIZE_CHIP) + 16
-        chip_x = inner_r - chip_w
-        caption_r = chip_x - 8
-        burning = "burning" in chip
-        shapes.append(t.Box(chip_x, head_cy - t.CHIP_H / 2, chip_w, t.CHIP_H,
-                            radius=t.CHIP_H / 2, fill=s.button_disabled))
-        shapes.append(t.Label(chip_x + chip_w / 2, head_cy, chip,
-                              size=t.SIZE_CHIP, anchor="center",
-                              color=s.danger if burning else s.text_secondary))
-    if caption:
-        shapes.append(t.Label(cap_l, head_cy, caption, size=t.SIZE_CAPTION,
-                              color=s.text_tertiary,
-                              max_width=caption_r - cap_l))
-
-    y = top + t.CARD_PAD_V + t.CARD_HEADER_H + t.CARD_INNER_GAP
-    if rows:
-        for row in rows:
-            _proc_row(shapes, hits, s, row, y, inner_l, inner_r, hover,
-                      confirm, tall=tall)
-            y += row_h
-    else:
-        shapes.append(t.Label(inner_l, y + t.STATE_ROW_H / 2, empty,
-                              size=t.SIZE_CAPTION, color=s.text_secondary))
-        y += t.STATE_ROW_H
-    if foot:
-        y += t.CARD_INNER_GAP
-        shapes.append(t.Label(inner_l, y + t.STATE_LINE_H / 2, foot,
-                              size=t.SIZE_CAPTION, color=s.text_tertiary,
-                              max_width=inner_r - inner_l))
-    return height
-
-
-def _system_view(shapes, hits, s, system, top, hover, confirm):
-    """The three System-tab cards, returning the cursor at the bottom of the
-    last one (the shared footer picks up from there)."""
-    left = system["leftovers"]
-    foot = left.get("foot", "")
-    if left.get("more"):
-        foot += f" · +{left['more']} more"
-    cursor = top + _vitals_card(shapes, s, system, top) + t.CARD_GAP
-    cursor += _proc_card(shapes, hits, s, "Leftovers",
-                         "orphans of dead sessions", left, cursor, hover,
-                         confirm, foot=foot, tall=True) + t.CARD_GAP
-    cursor += _proc_card(shapes, hits, s, "Busy",
-                         system["busy"].get("caption", ""), system["busy"],
-                         cursor, hover, confirm,
-                         empty="Nothing busy right now.")
-    return cursor
-
-
 def build(snapshot, *, version="", pending_version="", blocked_reason="",
           fetched_at="", stale=False, error="", now=None, hover="",
           provider="", confirm="", action_error="", refreshing=False,
-          stale_reason="", scheme=t.DARK, system=None,
+          stale_reason="", scheme=t.DARK,
           agy_stale=False, agy_stale_reason="") -> t.Layout:
     """Positioned primitives + hit rects for the whole popover.
 
@@ -794,7 +505,7 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
     both, so nothing about WHERE anything lands can differ between
     appearances, and a hit rect measured in one is valid in the other.
 
-    `provider` selects the visible tab ("claude"/"openai"/"agy"/"system"); ""
+    `provider` selects the visible tab ("claude"/"openai"/"agy"); ""
     auto-resolves to Claude when it has accounts, else OpenAI, else AGY.
 
     The tab row exists to choose BETWEEN providers, so it appears only when
@@ -828,10 +539,7 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
     openai = list(getattr(snapshot, "openai", []) or []) if snapshot else []
     agy_accounts = list(getattr(snapshot, "agy", []) or []) if snapshot else []
     # Which tabs exist: a provider gets a pill only when it has something to
-    # show. System rides the same row (its payload is passed in when the
-    # feature is on), so the row rule generalises from "both providers" to
-    # "two or more tabs" — a Claude-only machine with System off looks
-    # exactly as it did before this feature.
+    # show, and the row itself only when there are two or more tabs.
     tabs = []
     if accounts:
         tabs.append(("claude", "Claude"))
@@ -839,15 +547,6 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
         tabs.append(("openai", "OpenAI"))
     if agy_accounts:
         tabs.append(("agy", "Gemini"))
-    if system is not None:
-        # The payload's own count (from the FULL junk set), not a count of
-        # the 8 rows the panel displays — 9 burning orphans read "System · 8"
-        # before this. Older payloads without the field fall back.
-        left_block = system["leftovers"]
-        burning = left_block.get("burning",
-                                 sum(1 for row in left_block["rows"]
-                                     if row.get("burning")))
-        tabs.append(("system", f"System · {burning}" if burning else "System"))
     tab_names = [name for name, _ in tabs]
     if provider in tab_names:
         selected = provider
@@ -857,8 +556,6 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
         selected = "openai"
     elif agy_accounts:
         selected = "agy"
-    elif system is not None:
-        selected = "system"
     else:
         selected = "claude"
 
@@ -974,10 +671,8 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
             shapes.append(t.Label(label_x, cy, text, size=t.SIZE_CAPTION,
                                   bold=current, color=color,
                                   max_width=max_label_w))
-            tip = ("Show machine vitals and leftover processes"
-                   if name == "system" else f"Show {text} accounts")
             hits.append(t.Hit(hit_name, x, cy - t.BUTTON_H / 2, width,
-                              t.BUTTON_H, tooltip=tip))
+                              t.BUTTON_H, tooltip=f"Show {text} accounts"))
             x += width + t.TAB_GAP
         cursor += t.TAB_H + t.SECTION_GAP
     if action_error:
@@ -1000,67 +695,40 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
                           err_cy - t.REMOVE_HIT / 2, t.REMOVE_HIT,
                           t.REMOVE_HIT, tooltip="Dismiss"))
         cursor += block_h + t.CARD_GAP
-    if selected == "system":
-        # The System tab must not hide what a first run or a broken cswap
-        # needs the user to SEE: with no accounts the tab list collapsed to
-        # [system], auto-selected it, and the loading/error/onboarding
-        # lines lived only in the account branch — the user was never told
-        # to sign in, and a cswap failure was invisible (audit E-1). The
-        # same state lines render above the vitals here.
-        state_text = ""
-        if snapshot is None:
-            state_text = error or "Loading usage…"
-        elif not accounts and not openai and not agy_accounts:
-            state_text = NO_ACCOUNTS
-        if state_text:
-            lines = _lines_for_width(state_text, right - t.PAD)
-            block_h = t.STATE_ROW_H + (lines - 1) * t.STATE_LINE_H
-            shapes.append(t.Label(t.PAD, cursor + block_h / 2, state_text,
-                                  size=t.SIZE_CAPTION,
-                                  color=s.warning if (snapshot is None
-                                                      and error)
-                                  else s.text_secondary,
-                                  max_width=right - t.PAD, max_lines=lines))
-            cursor += block_h + t.CARD_GAP
-        # The System tab renders machine vitals + process rows instead of
-        # account cards; the footer below is shared with the account path.
-        cursor = _system_view(shapes, hits, s, system, cursor, hover, confirm)
+    if selected == "claude":
+        cards = accounts
+    elif selected == "openai":
+        cards = openai
     else:
-        if selected == "claude":
-            cards = accounts
-        elif selected == "openai":
-            cards = openai
-        else:
-            cards = agy_accounts
-        if snapshot is None:
-            text_ = error or "Loading usage…"
-            lines = _lines_for_width(text_, right - t.PAD)
-            block_h = t.STATE_ROW_H + (lines - 1) * t.STATE_LINE_H
-            shapes.append(t.Label(t.PAD, cursor + block_h / 2, text_,
-                                  size=t.SIZE_CAPTION,
-                                  color=s.warning if error
-                                  else s.text_secondary,
-                                  max_width=right - t.PAD, max_lines=lines))
-            cursor += block_h + t.CARD_GAP
-        elif selected == "claude" and snapshot.active_account is None:
-            # cswap registration is a Claude story; the OpenAI tab never begs
-            # the user to sign in to Claude Code. max_lines=2 (SwiftUI wraps
-            # at 2 here too) plus the matching height growth is FINDING 1:
-            # NO_ACCOUNTS needs ~355pt in a 308pt slot, and without both it
-            # used to middle-truncate into nonsense.
-            text_ = NO_ACCOUNTS if not accounts else UNREGISTERED
-            lines = _lines_for_width(text_, right - t.PAD)
-            block_h = t.STATE_ROW_H + (lines - 1) * t.STATE_LINE_H
-            shapes.append(t.Label(t.PAD, cursor + block_h / 2, text_,
-                                  size=t.SIZE_CAPTION, color=s.text_secondary,
-                                  max_width=right - t.PAD, max_lines=lines))
-            cursor += block_h + t.CARD_GAP
-        for account in cards:
-            cursor += _card(shapes, hits, s, account, cursor, now, hover,
-                            confirm) + t.CARD_GAP
-        if cards:
-            cursor -= t.CARD_GAP
-
+        cards = agy_accounts
+    if snapshot is None:
+        text_ = error or "Loading usage…"
+        lines = _lines_for_width(text_, right - t.PAD)
+        block_h = t.STATE_ROW_H + (lines - 1) * t.STATE_LINE_H
+        shapes.append(t.Label(t.PAD, cursor + block_h / 2, text_,
+                              size=t.SIZE_CAPTION,
+                              color=s.warning if error
+                              else s.text_secondary,
+                              max_width=right - t.PAD, max_lines=lines))
+        cursor += block_h + t.CARD_GAP
+    elif selected == "claude" and snapshot.active_account is None:
+        # cswap registration is a Claude story; the OpenAI tab never begs
+        # the user to sign in to Claude Code. max_lines=2 (SwiftUI wraps
+        # at 2 here too) plus the matching height growth is FINDING 1:
+        # NO_ACCOUNTS needs ~355pt in a 308pt slot, and without both it
+        # used to middle-truncate into nonsense.
+        text_ = NO_ACCOUNTS if not accounts else UNREGISTERED
+        lines = _lines_for_width(text_, right - t.PAD)
+        block_h = t.STATE_ROW_H + (lines - 1) * t.STATE_LINE_H
+        shapes.append(t.Label(t.PAD, cursor + block_h / 2, text_,
+                              size=t.SIZE_CAPTION, color=s.text_secondary,
+                              max_width=right - t.PAD, max_lines=lines))
+        cursor += block_h + t.CARD_GAP
+    for account in cards:
+        cursor += _card(shapes, hits, s, account, cursor, now, hover,
+                        confirm) + t.CARD_GAP
+    if cards:
+        cursor -= t.CARD_GAP
     cursor += t.SECTION_GAP
     foot_cy = cursor + t.FOOTER_H / 2
     label = f"v{version}" if version else ""
