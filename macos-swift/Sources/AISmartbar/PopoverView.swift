@@ -95,6 +95,7 @@ struct PopoverView: View {
                 } else {
                     loadingOrError
                 }
+                warmupActivity
                 footer
             }
             .onPreferenceChange(CardListStepKey.self) { listStep = $0 }
@@ -140,6 +141,7 @@ struct PopoverView: View {
             if openai.removeError != nil { openai.removeError = nil }
             if agy.switchError != nil { agy.switchError = nil }
             if agy.removeError != nil { agy.removeError = nil }
+            warmup.dismissFailedNowResult()
         }
     }
 
@@ -158,7 +160,10 @@ struct PopoverView: View {
             account: account,
             claudePlan: plans.plans[account.identity] ?? "",
             claudeDevices: presence.counts[account.identity] ?? 0,
-            switching: account.provider == "agy" ? agy.switchInFlight : store.switchInFlight,
+            // Per provider: OpenAI cards have no switcher, so a Claude switch
+            // must not mark their active card "Switching…".
+            switching: account.provider == "agy" ? agy.switchInFlight
+                : account.provider == "claude" ? store.switchInFlight : false,
             onSwitch: { [store, agy] in
                 if account.provider == "agy" {
                     agy.switchTo(account.email)
@@ -373,6 +378,28 @@ struct PopoverView: View {
                                  maxHeight: Self.listMaxHeight) { cards }
     }
 
+    /// "Warm up idle windows now" lives in the More menu, which closes on
+    /// click — so its progress and outcome show here, then clear themselves.
+    @ViewBuilder
+    private var warmupActivity: some View {
+        if warmup.isRunningNow {
+            HStack(spacing: 9) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Warming idle windows…")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(palette.textSecondary)
+            }
+            .accessibilityElement(children: .combine)
+        } else if let result = warmup.nowResult {
+            Label(result.text,
+                  systemImage: result.failed ? "exclamationmark.triangle" : "checkmark.circle")
+                .font(.system(size: 12.5))
+                .foregroundStyle(result.failed ? palette.warning : palette.textSecondary)
+                .lineLimit(2)
+        }
+    }
+
     /// Transient updater status, plus the one-click upgrade when a release is
     /// waiting. With no update activity this section disappears completely;
     /// the running version lives in the About menu row.
@@ -495,12 +522,20 @@ struct PopoverView: View {
                     if trackOpenAI { openai.refresh() }
                     if trackAgy { agy.refresh() }
                 } label: {
-                    headerIcon("arrow.clockwise.circle", enabled: !refreshBusy)
+                    // A fetch is a Python run of a few seconds: spin in the
+                    // button's own box so the header does not shift.
+                    if refreshBusy {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(width: 35, height: 35)
+                    } else {
+                        headerIcon("arrow.clockwise.circle")
+                    }
                 }
                 .buttonStyle(.borderless)
                 .disabled(refreshBusy)
-                .help("Refresh now")
-                .accessibilityLabel("Refresh now")
+                .help(refreshBusy ? "Refreshing…" : "Refresh now")
+                .accessibilityLabel(refreshBusy ? "Refreshing" : "Refresh now")
                 AppOptionsMenu()
             }
             // Each circle sits centred in its 35pt box; pull the row out by

@@ -19,7 +19,8 @@ struct AccountCardView: View, Equatable {
     /// address — both Claude facts, looked up by email by the parent.
     let claudePlan: String
     let claudeDevices: Int
-    /// A Claude switch is already running: Make Active waits for it.
+    /// A switch on this card's provider is running: Make Active waits for
+    /// it, and the card it is switching to shows "Switching…".
     let switching: Bool
     let onSwitch: () -> Void
     let onRemove: () -> Void
@@ -268,7 +269,11 @@ struct AccountCardView: View, Equatable {
             if !accountBadge.isEmpty {
                 planBadge
             }
-            if account.active {
+            if account.active && switching {
+                // The optimistic flip already moved the card here, but the
+                // switch is still running: say so instead of claiming ACTIVE.
+                switchingChip
+            } else if account.active {
                 Text("ACTIVE")
                     .font(.system(size: 11.5, weight: .bold))
                     .foregroundStyle(palette.accentText)
@@ -352,6 +357,24 @@ struct AccountCardView: View, Equatable {
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
             .background(Capsule().fill(palette.buttonDisabled))
+    }
+
+    /// Stands where the ACTIVE chip will land, in the plan badge's neutral
+    /// fill: the account is on its way to active, not there yet.
+    private var switchingChip: some View {
+        HStack(spacing: 5) {
+            ProgressView()
+                .controlSize(.mini)
+            Text("Switching…")
+        }
+        .font(.system(size: 11.5, weight: .semibold))
+        .foregroundStyle(palette.textSecondary)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(Capsule().fill(palette.buttonDisabled))
+        .help("Switching to \(account.email)")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Switching to \(account.email)")
     }
 
     /// Solid = a real reading (purple when a limit is spent). Hollow gray =

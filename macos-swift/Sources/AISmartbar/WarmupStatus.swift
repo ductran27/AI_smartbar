@@ -13,8 +13,11 @@ final class WarmupStatus: ObservableObject {
     @Published private(set) var summary = "Active"
     @Published private(set) var isRunningNow = false
     @Published private(set) var hasLoaded = false
+    /// Outcome of the last manual warmup; see NowResult.
+    @Published private(set) var nowResult: NowResult?
 
     private var lastStarted: Date?
+    private var nowResultClear: Task<Void, Never>?
     private var generation = 0
 
     private struct SnapshotData {
@@ -102,18 +105,73 @@ final class WarmupStatus: ObservableObject {
     func warmNow(onComplete: @escaping () -> Void = {}) {
         guard !isRunningNow else { return }
         isRunningNow = true
+        showNowResult(nil)
+        // Pings counted today before the run, so the outcome can say how
+        // many this run sent. nil until the first status read.
+        let attemptsBefore = hasLoaded ? attemptsToday : nil
         generation += 1
         let current = generation
         Task.detached(priority: .userInitiated) {
-            let parsed = Self.run(["--warmup-now"])
+            let raw = Launcher.json(["--warmup-now"])
+            let parsed = raw.flatMap(Self.parse)
+            let ok = raw?["ok"] as? Bool == true
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.isRunningNow = false
                 if current == self.generation, let parsed {
                     self.apply(parsed)
                 }
+                self.showNowResult(Self.nowResult(
+                    ran: parsed != nil, ok: ok,
+                    before: attemptsBefore, after: parsed?.attemptsToday))
                 onComplete()
             }
+        }
+    }
+
+    /// The outcome of the last "Warm up idle windows now". The button lives
+    /// in a menu that closes on click, so the popover shows this instead. A
+    /// success clears itself after a few seconds; a failure stays until the
+    /// popover closes, like the card actions' errors.
+    struct NowResult: Equatable {
+        let text: String
+        let failed: Bool
+    }
+
+    private func showNowResult(_ result: NowResult?) {
+        nowResultClear?.cancel()
+        nowResult = result
+        guard let result, !result.failed else { return }
+        nowResultClear = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.nowResult = nil
+        }
+    }
+
+    func dismissFailedNowResult() {
+        if nowResult?.failed == true { showNowResult(nil) }
+    }
+
+    nonisolated static func nowResult(ran: Bool, ok: Bool,
+                                      before: Int?, after: Int?) -> NowResult {
+        guard ran else {
+            return NowResult(text: "Couldn't start warmup", failed: true)
+        }
+        guard ok else {
+            return NowResult(text: "Some windows didn't warm up — see warmup.log",
+                             failed: true)
+        }
+        // A run across midnight resets the day's count; then `after` alone
+        // is this run's pings.
+        guard let before, let after else {
+            return NowResult(text: "Warmed up idle windows", failed: false)
+        }
+        let sent = after >= before ? after - before : after
+        switch sent {
+        case 0: return NowResult(text: "No idle windows to warm up", failed: false)
+        case 1: return NowResult(text: "Warmed up 1 idle window", failed: false)
+        default: return NowResult(text: "Warmed up \(sent) idle windows", failed: false)
         }
     }
 
@@ -128,7 +186,10 @@ final class WarmupStatus: ObservableObject {
     }
 
     nonisolated private static func run(_ args: [String]) -> SnapshotData? {
-        guard let raw = Launcher.json(args) else { return nil }
+        Launcher.json(args).flatMap(parse)
+    }
+
+    nonisolated private static func parse(_ raw: [String: Any]) -> SnapshotData? {
         let paused = raw["paused"] as? Bool ?? false
         let quiet = raw["quiet"] as? String ?? ""
         let agyMode = raw["agy"] as? String ?? "on"
