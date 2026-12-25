@@ -23,9 +23,11 @@ final class AutoSwitchStatusTests: XCTestCase {
 
     private let helper = Helper()
     private var told: [String] = []
+    private var savedOn = false
 
     private func make() -> AutoSwitchStatus {
         AutoSwitchStatus(launch: { [helper] in helper.answer($0) },
+                         isOnInFile: { self.savedOn },
                          notify: { title, _ in self.told.append(title) })
     }
 
@@ -58,6 +60,21 @@ final class AutoSwitchStatusTests: XCTestCase {
         await wait { switched == 1 }
         XCTAssertEqual(told, ["Switched to b@x.com"])
         XCTAssertEqual(auto.text, "14:05 to b@x.com (5h 86%)")
+        XCTAssertEqual(helper.actions, ["status", "once"])
+    }
+
+    func testTurnedOnFromATerminalItLooksToo() async {
+        helper.answers = [
+            "status": ["on": false, "available": true, "text": ""],
+            "once": ["on": true, "available": true, "text": ""]]
+        let auto = make()
+        auto.setEnabled(true)
+        await wait { auto.available }
+        auto.look()
+        XCTAssertEqual(helper.actions, ["status"])
+        savedOn = true
+        auto.look()
+        await wait { auto.on }
         XCTAssertEqual(helper.actions, ["status", "once"])
     }
 

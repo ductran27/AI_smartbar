@@ -17,6 +17,7 @@ final class AutoSwitchStatus: ObservableObject {
     /// Runs the launcher with one action; its JSON or nil.
     typealias Launch = @Sendable (String) -> [String: Any]?
     private let launch: Launch
+    private let isOnInFile: () -> Bool
     private let notify: (String, String) -> Void
     private var timer: Timer?
     private var wakeObserver: NSObjectProtocol?
@@ -30,10 +31,12 @@ final class AutoSwitchStatus: ObservableObject {
     var onError: (String) -> Void = { _ in }
 
     init(launch: @escaping Launch = { Launcher.json(["--auto-switch", $0]) },
+         isOnInFile: @escaping () -> Bool = { AutoSwitchStatus.readFile() },
          notify: @escaping (String, String) -> Void = {
              UsageStore.notify(title: $0, body: $1)
          }) {
         self.launch = launch
+        self.isOnInFile = isOnInFile
         self.notify = notify
         // The timer stands still while the Mac sleeps.
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -74,8 +77,18 @@ final class AutoSwitchStatus: ObservableObject {
         run(next ? "on" : "off")
     }
 
-    private func look() {
-        guard trackingEnabled, on, !isLooking else { return }
+    /// The choice as auto_switch.py saved it.
+    nonisolated private static func readFile() -> Bool {
+        guard let data = try? Data(contentsOf: Launcher.cacheFile("auto-switch.json")),
+              let state = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return false }
+        return state["on"] as? Bool ?? false
+    }
+
+    /// One look, when it is on and none is running.
+    func look() {
+        // It can also be turned on from a terminal.
+        guard trackingEnabled, !isLooking, on || isOnInFile() else { return }
         isLooking = true
         run("once")
     }
@@ -111,6 +124,6 @@ final class AutoSwitchStatus: ObservableObject {
         text = answer["text"] as? String ?? ""
         if let error = answer["error"] as? String, !error.isEmpty { onError(error) }
         // Just turned on, or found on at launch: do not wait a minute.
-        if on, !wasOn { look() }
+        if on, !wasOn, action != "once" { look() }
     }
 }
