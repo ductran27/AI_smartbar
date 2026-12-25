@@ -69,6 +69,8 @@ cat > "$PLIST" <<EOF
     <key>SMARTBAR_REPO_ROOT</key><string>${XREPO}</string>${CONFIG_PLIST}
   </dict>
   <key>RunAtLoad</key><true/>
+  <!-- A restart must not kill a cswap that is saving a login. -->
+  <key>AbandonProcessGroup</key><true/>
   <key>StandardErrorPath</key><string>${XHOME}/Library/Logs/ai-smartbar.log</string>
 </dict>
 </plist>
@@ -77,8 +79,18 @@ launchctl unload "$PLIST" 2>/dev/null || true
 launchctl load "$PLIST"
 echo "ai-smartbar installed — check your menu bar."
 
-# Self-updating is ON by default (see install/macos-update.sh).
+# An old claude-swap can lose logins. Only a warning: the updater re-runs this
+# script and rolls the whole release back when it fails.
+ENGINE_NOTICE="$(PYTHONPATH="$REPO" python3 -c \
+  'from smartbar.core import engine; print(engine.notice())' 2>/dev/null || true)"
+[[ -z "$ENGINE_NOTICE" ]] \
+  || echo "WARNING: ${ENGINE_NOTICE}: $REPO/bin/ai-smartbar --update-engine" >&2
+
+# Self-updating is ON by default (see install/macos-update.sh); the last arm is
+# explained in install/macos-swift.sh.
 if [[ "$AUTO_UPDATE" == "1" ]]; then
   "$REPO/install/macos-update.sh" ${CHANNEL_ARG[@]+"${CHANNEL_ARG[@]}"} || \
     echo "WARNING: update agent NOT installed — this device will not self-update." >&2
+elif [[ "${SMARTBAR_UPDATE_APPLY:-}" != "1" ]]; then
+  "$REPO/install/macos-update.sh" --uninstall
 fi

@@ -15,9 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
-import subprocess
 import os
-import socket
 import sys
 import tempfile
 import time
@@ -95,39 +93,17 @@ def device_id() -> str:
 def device_label() -> str:
     """Short name shown by --presence-status, so "(3)" can be checked.
 
-    Platform first, then the hostname: `mac-laptop`, `linux-thinkpad`. A
-    beacon otherwise carries no hint of what a machine IS, so "which of my
-    devices is that, and is my Linux box even in the loop?" could not be
-    answered from the count at all — including by me, when checking whether
-    this feature works across operating systems.
+    Only the platform by default (`mac`, `linux`, `win`): the label goes into
+    a ref anyone who can read the repo can list, and a computer name often
+    holds a person's name.
 
-    SMARTBAR_PRESENCE_LABEL overrides the whole thing, prefix included (set
-    it empty to publish nothing but "device" — the count works the same, only
-    the diagnostic gets less readable).
+    SMARTBAR_PRESENCE_LABEL replaces it, to tell two Macs apart (set it empty
+    to publish nothing but "device" — the count works the same).
     """
     raw = os.environ.get("SMARTBAR_PRESENCE_LABEL")
     if raw is not None:
         return presence.sanitize_label(raw)
-    host = ""
-    if sys.platform == "darwin":
-        # gethostname() on macOS returns the DHCP-assigned name — this very
-        # machine's label silently became "mac-dhcp-172-27-078-158" and the
-        # ref churned on every network change. LocalHostName is the stable
-        # user-chosen one.
-        try:
-            host = subprocess.check_output(
-                ["/usr/sbin/scutil", "--get", "LocalHostName"],
-                text=True, timeout=5).strip()
-        except (OSError, subprocess.SubprocessError):
-            host = ""
-    if not host:
-        try:
-            host = socket.gethostname()
-        except OSError:
-            host = ""
-    # sanitize_label truncates, so the prefix is what survives on a machine
-    # with a very long name — which is the part worth keeping.
-    return presence.sanitize_label("{}-{}".format(presence.platform_tag(), host))
+    return presence.sanitize_label(presence.platform_tag())
 
 
 def _accounts():

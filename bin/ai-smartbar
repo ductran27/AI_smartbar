@@ -26,7 +26,7 @@ def once() -> int:
     # the same data — which is exactly the thing people run --once to check.
     # Read-only: no beat, so a diagnostic never announces this device.
     presence.apply_counts(snap, presence_client.counts())
-    snap.openai = codex.accounts()
+    snap.openai = codex.accounts(fresh=True)
     snap.agy = agy.accounts(fresh=True)
     account = snap.active_account
     m = model.worst(account)
@@ -300,6 +300,9 @@ def main() -> int:
                         help="print the OpenAI/ChatGPT accounts as JSON "
                              "(the macOS app's data source; output is "
                              "always JSON, --json is accepted for symmetry)")
+    parser.add_argument("--fresh", action="store_true",
+                        help="with --openai: ask Codex now instead of "
+                             "answering from the last few minutes")
     parser.add_argument("--agy", action="store_true",
                         help="print the Antigravity CLI (agy) accounts as JSON "
                              "(the macOS app's data source; output is "
@@ -314,6 +317,9 @@ def main() -> int:
                              "openai:<email> / agy:<email> forgets the "
                              "remembered card. The active account is always "
                              "refused")
+    parser.add_argument("--update-engine", action="store_true",
+                        help="install the claude-swap release this app needs "
+                             "and print a JSON result")
     parser.add_argument("--presence-status", action="store_true",
                         help="name the devices behind the counts, and say "
                              "whether this one is visible to them")
@@ -385,8 +391,10 @@ def main() -> int:
         return 0
     if args.warmup_now:
         from smartbar import warmup_runner
-        rc = warmup_runner.run_once(manual=True)
-        print(json.dumps({"ok": rc == 0, **warmup_runner.status_payload()}))
+        report: dict = {}
+        rc = warmup_runner.run_once(manual=True, report=report)
+        print(json.dumps({"ok": rc == 0, **report,
+                          **warmup_runner.status_payload()}))
         return 0 if rc == 0 else 1
     if args.open_panel:
         return open_panel()
@@ -409,7 +417,7 @@ def main() -> int:
         return 0
     if args.openai:
         from smartbar.core import codex
-        print(json.dumps(codex.payload()))
+        print(json.dumps(codex.payload(fresh=args.fresh)))
         return 0
     if args.agy:
         from smartbar.core import agy
@@ -419,6 +427,11 @@ def main() -> int:
         from smartbar.core import agy
         ok, error = agy.switch_account(args.switch_agy)
         print(json.dumps({"ok": ok, "error": error}))
+        return 0 if ok else 1
+    if args.update_engine:
+        from smartbar.core import engine
+        ok, message = engine.upgrade()
+        print(json.dumps({"ok": ok, "message": message}))
         return 0 if ok else 1
     if args.remove_account is not None:
         from smartbar.core import account_removal

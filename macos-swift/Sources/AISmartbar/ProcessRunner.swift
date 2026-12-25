@@ -8,6 +8,8 @@ enum ProcessRunner {
         let status: Int32
         let stdout: Data
         let stderr: Data
+        /// Ended by the limit, so its output may be cut short.
+        var timedOut = false
     }
 
     /// Run `process` (configured, not yet started) and wait for it. A child
@@ -20,8 +22,14 @@ enum ProcessRunner {
         process.standardError = stderrPipe
         try process.run()
 
+        let expired = NSLock()
+        var timedOut = false
         let killTimer = DispatchWorkItem {
-            if process.isRunning { process.terminate() }
+            guard process.isRunning else { return }
+            expired.lock()
+            timedOut = true
+            expired.unlock()
+            process.terminate()
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout,
                                           execute: killTimer)
@@ -39,7 +47,9 @@ enum ProcessRunner {
         drained.wait()
         process.waitUntilExit()
         killTimer.cancel()
+        expired.lock()
+        defer { expired.unlock() }
         return Result(status: process.terminationStatus, stdout: outData,
-                      stderr: errData)
+                      stderr: errData, timedOut: timedOut)
     }
 }

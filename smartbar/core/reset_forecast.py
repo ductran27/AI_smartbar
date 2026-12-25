@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
@@ -29,7 +30,8 @@ API_URL = "https://tiboreset.com/api/forecast"
 PAGE_URL = "https://tiboreset.com/forecast"
 TTL = timedelta(hours=1)
 MAX_AGE = timedelta(hours=12)
-TIMEOUT = 4.0
+TIMEOUT = 4.0       # per socket operation
+DEADLINE = 5.0      # for the whole request
 MAX_BYTES = 65536
 
 
@@ -58,23 +60,53 @@ def _download() -> dict:
     return data
 
 
+def _within_deadline(fetch) -> dict:
+    """fetch()'s result, or TimeoutError once DEADLINE has passed.
+
+    A socket timeout restarts with every byte, so a slow server could hold
+    the caller for minutes. The thread is a daemon: one still waiting must
+    not keep the process alive."""
+    done: dict = {}
+
+    def run():
+        try:
+            done["data"] = fetch()
+        except Exception as exc:
+            done["error"] = exc
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(DEADLINE)
+    if "error" in done:
+        raise done["error"]
+    if "data" not in done:
+        raise TimeoutError("no answer in time")
+    return done["data"]
+
+
+def _save(path: str, cache: dict) -> None:
+    try:
+        portable.write_json_atomic(path, cache)
+    except OSError:
+        pass  # a read-only cache just means fetching every time
+
+
 def _cached_data(now: datetime, fetch) -> dict | None:
     """The forecast data, re-fetched once TTL has passed since the last try."""
     path = _cache_path()
     cache = portable.read_json_dict(path) or {}
-    checked = parse_iso(cache.get("checkedAt", ""))
+    checked = parse_iso(str(cache.get("checkedAt") or ""))
     if checked is None or not timedelta(0) <= now - checked < TTL:
+        # Saved before asking: a try that gets this process killed counts too.
         cache["checkedAt"] = _iso(now)
+        _save(path, cache)
         try:
-            cache["data"] = fetch()
+            cache["data"] = _within_deadline(fetch)
             cache["fetchedAt"] = _iso(now)
-        except Exception as exc:  # offline, site down, changed shape
+            _save(path, cache)
+        except Exception as exc:  # offline, too slow, changed shape
             log.info("reset forecast unavailable: %s", exc)
-        try:
-            portable.write_json_atomic(path, cache)
-        except OSError:
-            pass  # a read-only cache just means fetching every time
-    fetched = parse_iso(cache.get("fetchedAt", ""))
+    fetched = parse_iso(str(cache.get("fetchedAt") or ""))
     if fetched is None or now - fetched > MAX_AGE:
         return None
     data = cache.get("data")
@@ -95,7 +127,7 @@ def _clock(hour_utc: int, now: datetime, hour24: bool) -> str:
                         microsecond=0).astimezone()
     if hour24:
         return local.strftime("%H:%M")
-    return local.strftime("%I %p").lstrip("0")
+    return local.strftime("%I:%M %p" if local.minute else "%I %p").lstrip("0")
 
 
 def display(data: dict, now: datetime, hour24: bool | None = None) -> dict | None:
@@ -104,7 +136,7 @@ def display(data: dict, now: datetime, hour24: bool | None = None) -> dict | Non
     try:
         day = round(float(data["within24h"]))
         two_days = round(float(data["within48h"]))
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None
     if not (0 <= day <= 100 and 0 <= two_days <= 100):
         return None
@@ -118,7 +150,7 @@ def display(data: dict, now: datetime, hour24: bool | None = None) -> dict | Non
     if isinstance(window, dict) and str(window.get("timezone")) == "UTC":
         try:
             start, end = int(window["startHour"]), int(window["endHour"])
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             pass
         else:
             if hour24 is None:
@@ -135,9 +167,16 @@ def display(data: dict, now: datetime, hour24: bool | None = None) -> dict | Non
 
 
 def current(now: datetime | None = None, fetch=None) -> dict | None:
-    """The display-ready forecast, or None (off, never fetched, too old)."""
+    """The display-ready forecast, or None (off, never fetched, too old).
+
+    Never raises: an odd answer from the site must not cost the caller its
+    account list."""
     if not enabled():
         return None
     now = now or datetime.now(timezone.utc)
-    data = _cached_data(now, fetch or _download)
-    return display(data, now) if data is not None else None
+    try:
+        data = _cached_data(now, fetch or _download)
+        return display(data, now) if data is not None else None
+    except Exception as exc:
+        log.warning("reset forecast failed: %r", exc)
+        return None

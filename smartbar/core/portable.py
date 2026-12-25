@@ -16,6 +16,7 @@ function body instead of at module scope.
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -33,13 +34,15 @@ import time
 #: Passing both together is a documented Windows error.
 
 
-def lock(path: str):
+def lock(path: str, strict: bool = False):
     """Take an exclusive, non-blocking advisory lock on `path`.
 
     Returns an open file handle on success, kept alive by the caller for as
     long as the lock should be held (closing it, or the process exiting,
     releases it). Returns None when another process already holds the lock,
     which every call site treats as "another run is in progress; skip".
+    With `strict`, None means only that: a lock that cannot be taken for any
+    other reason (no lock support on that disk) raises OSError.
 
     The three original call sites all did `open(path, "w")` before locking.
     That mode TRUNCATES the file, which was harmless under `fcntl.flock`:
@@ -65,26 +68,22 @@ def lock(path: str):
     try:
         handle = open(path, "a+")
     except OSError:
+        if strict:
+            raise
         return None
     try:
         if sys.platform == "win32":
             import msvcrt
-
-            try:
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            except OSError:
-                handle.close()
-                return None
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
-
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                handle.close()
-                return None
-    except Exception:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except Exception as exc:
         handle.close()
+        busy = getattr(exc, "errno", None) in (
+            errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES, errno.EDEADLK)
+        if strict and not busy:
+            raise OSError(f"cannot lock {path}: {exc}") from exc
         return None
     return handle
 
@@ -143,6 +142,17 @@ def no_window() -> dict:
         # do with the branch under test.
         return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
     return {}
+
+
+def own_session() -> dict:
+    """kwargs for a child that must finish even when this process is stopped.
+
+    launchd and a closing terminal signal the whole process group, and a
+    cswap that dies between a token exchange and its save signs that account
+    out. On POSIX the child gets its own session; on Windows, no console."""
+    if sys.platform == "win32":
+        return no_window()
+    return {"start_new_session": True}
 
 
 def read_json_dict(path: str):

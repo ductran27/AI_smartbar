@@ -233,7 +233,18 @@ START_TIMER=0
 if [[ "$AUTO_UPDATE" == "1" ]]; then
   install_updater || \
     echo "WARNING: this device will not self-update (see above)." >&2
+elif [[ "${SMARTBAR_UPDATE_APPLY:-}" != "1" ]]; then
+  # Also on a device that already has the timer, or the flag does nothing.
+  remove_timer
+  echo "Update timer removed — this device no longer self-updates."
 fi
+
+# An old claude-swap can lose logins. Only a warning: the updater re-runs this
+# script and rolls the whole release back when it fails.
+ENGINE_NOTICE="$(PYTHONPATH="$REPO" python3 -c \
+  'from smartbar.core import engine; print(engine.notice())' 2>/dev/null || true)"
+[[ -z "$ENGINE_NOTICE" ]] \
+  || echo "WARNING: ${ENGINE_NOTICE}: $REPO/bin/ai-smartbar --update-engine" >&2
 
 # The tray needs a display. Under the updater (a systemd timer or cron) this
 # shell has none, and restarting the tray from here KILLED the running one

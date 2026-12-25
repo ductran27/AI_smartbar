@@ -14,12 +14,22 @@ from datetime import datetime, timezone
 
 from smartbar.core import model
 from smartbar.core import popover_theme as t
-from smartbar.core.reset_countdown_format import parse_iso, remaining_text
-from smartbar.core.reset_countdown_format import prefers_24_hour_clock
+from smartbar.core.login_watch import Login
+from smartbar.core.recapture import RecapturePolicy
+from smartbar.core.reset_countdown_format import (
+    parse_iso,
+    prefers_24_hour_clock,
+    remaining_text,
+)
 
 NO_ACCOUNTS = ("No accounts yet — sign in to Claude Code and it will be "
                "registered automatically")
-UNREGISTERED = "Current login isn't registered — adding it automatically"
+UNREGISTERED = "Current login isn't registered"
+# How cswap._binary's error starts on a machine without claude-swap, where
+# Claude needs no tab of its own.
+NOT_INSTALLED = "cswap binary not found"
+# Fill of the bars of an old reading, against 1.0 for a current one.
+OLD_BAR_ALPHA = 0.4
 
 
 def pin_origin(workareas, size, margin):
@@ -80,7 +90,8 @@ def restore_origin(saved, workareas, size):
 
 
 def updated_label(fetched_at: str, now=None, hour24=None) -> str:
-    """"Updated 2:02 PM" (or "Updated 14:02") from an ISO stamp, or "".
+    """"Updated 2:02 PM" (or "Updated 14:02") from an ISO stamp, or "". On
+    another day it is "Updated 22 Dec": a bare time would read as today's.
 
     Mirrors the Swift header, which asks SwiftUI's own `.formatted(time:
     .shortened)` and so already follows the Mac's Region setting; this
@@ -89,15 +100,15 @@ def updated_label(fetched_at: str, now=None, hour24=None) -> str:
     convention regardless of the guess (mainly for tests, where the
     machine running them must not change the expected output).
     """
-    stamp = parse_iso(fetched_at)
-    if stamp is None:
-        return ""
-    local = stamp.astimezone()
+    read_at = parse_iso(fetched_at)
+    if read_at is not None:
+        local = read_at.astimezone()
+        if local.date() != (now or datetime.now(timezone.utc)).astimezone().date():
+            return f"Updated {local.day} {local:%b}"
     if hour24 is None:
         hour24 = prefers_24_hour_clock()
-    if hour24:
-        return "Updated " + local.strftime("%H:%M")
-    return "Updated " + local.strftime("%I:%M %p").lstrip("0")
+    clock = model.clock_text(fetched_at, hour24)
+    return f"Updated {clock}" if clock else ""
 
 
 def _lines_for_width(text, width, *, size=t.SIZE_CAPTION, bold=False,
@@ -116,21 +127,35 @@ def _lines_for_width(text, width, *, size=t.SIZE_CAPTION, bold=False,
     return cap
 
 
-def state_lines(account) -> int:
-    """How many lines an account's explanatory caption needs inside a card
-    (SwiftUI wraps at 2 via .lineLimit(2)).
+def _notes(account, now=None, capture_error="") -> list:
+    """The explanatory lines of a card, drawn above its bars, as
+    [(text, warn, line count)] (SwiftUI wraps at 2 via .lineLimit(2)).
 
-    A blocked account's line makes room for a warn glyph in front of it
-    (see _card_body), narrower by the same INLINE_ICON/
-    INLINE_ICON_GAP the glyph and its gap reserve there — otherwise this
-    could estimate one line for text that, indented past the glyph, wraps
-    to two, silently overflowing the card height reserved for it.
+    A `warn` line makes room for a warn glyph in front of it (see
+    _card_body), narrower by the same INLINE_ICON/INLINE_ICON_GAP the glyph
+    and its gap reserve there — otherwise this could estimate one line for
+    text that, indented past the glyph, wraps to two, silently overflowing
+    the card height reserved for it.
     """
-    text = model.state_text(account) or "No usage data"
+    found = []
+    if account.warning:
+        found.append((account.warning, True))
+    if not account.metrics:
+        found.append((model.card_text(account, now, capture_error),
+                      model.switch_blocked(account)
+                      or model.needs_restore(account)))
+    elif model.signed_out(account) and account.fetched_at:
+        found.append((model.read_age(account.fetched_at, now), False))
     room = t.WIDTH - 2 * t.PAD - 2 * t.CARD_PAD_H
-    if model.switch_blocked(account):
-        room -= t.INLINE_ICON + t.INLINE_ICON_GAP
-    return _lines_for_width(text, room)
+    glyph = t.INLINE_ICON + t.INLINE_ICON_GAP
+    return [(text, warn,
+             _lines_for_width(text, room - glyph if warn else room))
+            for text, warn in found]
+
+
+# Where the user spends a saved reset. The app never does it by itself.
+SAVED_RESETS_TIP = {"openai": "Use it in Codex: /usage",
+                    "agy": "Use it in agy: /usage"}
 
 
 def _confirm_question(account):
@@ -156,8 +181,12 @@ def confirm_header_height(account) -> float:
     return question_h + t.CARD_INNER_GAP + t.BUTTON_H
 
 
-def card_height(account, confirm=False) -> float:
-    """Height of one account card: metrics, explanatory line, or (with
+def _note_height(lines) -> float:
+    return t.STATE_ROW_H + (lines - 1) * t.STATE_LINE_H
+
+
+def card_height(account, confirm=False, now=None, capture_error="") -> float:
+    """Height of one account card: explanatory lines, metrics, and (with
     `confirm=True`) the remove-confirm header in place of the normal one.
 
     The confirm header is allowed to be taller than the normal one — a
@@ -165,11 +194,13 @@ def card_height(account, confirm=False) -> float:
     account identity can be shown un-truncated (see FINDING 2). The rest
     of the card (its body) never reflows because of it.
     """
-    if account.metrics:
-        body = (len(account.metrics) * t.ROW_H
-                + (len(account.metrics) - 1) * t.ROW_GAP)
-    else:
-        body = t.STATE_ROW_H + (state_lines(account) - 1) * t.STATE_LINE_H
+    parts = [_note_height(lines)
+             for _, _, lines in _notes(account, now, capture_error)]
+    rows = account.metrics or model.old_metrics(account, now)
+    parts += [t.ROW_H] * len(rows)
+    if model.saved_resets_text(account, now):
+        parts.append(_note_height(1))
+    body = sum(parts) + (len(parts) - 1) * t.ROW_GAP
     header = confirm_header_height(account) if confirm else t.CARD_HEADER_H
     return t.CARD_PAD_V * 2 + header + t.CARD_INNER_GAP + body
 
@@ -189,7 +220,7 @@ def _button(shapes, hits, s, name, right, cy, text, *, enabled=True,
         fill = s.accent_hover if hover == name else s.accent
         border = None
         label_color = s.accent_text
-    elif danger:
+    elif danger and enabled:
         fill = s.danger_hover if hover == name else s.danger
         border = None
         label_color = s.accent_text
@@ -207,10 +238,23 @@ def _button(shapes, hits, s, name, right, cy, text, *, enabled=True,
     return x
 
 
-def _bar(shapes, s, x, y, w, metric, now):
+def _chip(shapes, s, right, cy, text, color):
+    """Right-aligned neutral chip, a fact and not a control; returns its
+    left edge."""
+    width = t.text_width(text, t.SIZE_CHIP) + 18
+    x = right - width
+    shapes.append(t.Box(x, cy - t.CHIP_H / 2, width, t.CHIP_H,
+                        radius=t.CHIP_H / 2, fill=s.button_disabled))
+    shapes.append(t.Label(x + width / 2, cy, text, size=t.SIZE_CHIP,
+                          anchor="center", color=color))
+    return x
+
+
+def _bar(shapes, s, x, y, w, metric, now, old=False):
     """Track + proportional fill + pace caret for one metric, at a given
     x/y/width. Factored out of _card_body and kept that way: the caret
-    maths is worth having in exactly one place."""
+    maths is worth having in exactly one place. An `old` reading is dimmed
+    and gets no caret, which would set a past figure against the time now."""
     shapes.append(t.Box(x, y, w, t.BAR_H, radius=t.BAR_H / 2,
                         fill=s.bar_track))
     fraction = min(max(metric.pct, 0.0), 100.0) / 100.0
@@ -221,7 +265,9 @@ def _bar(shapes, s, x, y, w, metric, now):
         # cannot fall out of step with the track if the bar is resized.
         shapes.append(t.Box(x, y, max(t.BAR_H, w * fraction), t.BAR_H,
                             radius=t.BAR_H / 2,
-                            fill=s.status_rgba(model.color(metric.pct))))
+                            fill=s.status_rgba(
+                                model.color(metric.pct),
+                                OLD_BAR_ALPHA if old else 1.0)))
     # See PACE_W's own comment (popover_theme.py) for why "how far through
     # the window" has to be a second MARK rather than a second colour on
     # the fill, and why that mark hangs UNDER the bar instead of cutting
@@ -229,7 +275,7 @@ def _bar(shapes, s, x, y, w, metric, now):
     # centred on the pace position, still clamped so a window that has only
     # just opened (or is about to close) keeps its tick under the bar
     # rather than half a hairline outside it.
-    pace = model.pace_fraction(metric, now)
+    pace = None if old else model.pace_fraction(metric, now)
     if pace is not None:
         half = t.PACE_W / 2
         center = min(max(x + w * pace, x + half), x + w - half)
@@ -237,7 +283,27 @@ def _bar(shapes, s, x, y, w, metric, now):
                             radius=0.0, fill=s.pace))
 
 
-def _card(shapes, hits, s, account, top, now, hover, confirm=""):
+def _no_active_text(snapshot, capture_error):
+    """(text, is it a warning) while no account is active. Only a save that
+    was tried can have failed: signed out, there is nothing to save."""
+    if not capture_error:
+        return (UNREGISTERED if snapshot.accounts else NO_ACCOUNTS), False
+    if capture_error == RecapturePolicy.idle_reason(snapshot, Login()):
+        return (capture_error if snapshot.accounts else NO_ACCOUNTS), False
+    if capture_error == RecapturePolicy.idle_reason(snapshot):
+        return capture_error, False
+    return f"Login not saved: {capture_error}", True
+
+
+def _removable(account) -> bool:
+    """Not a login that is in place: the next read would bring it back. A
+    ChatGPT login of another Codex home is in place without being active."""
+    signed_in = account.provider == "openai" and account.status != "signed_out"
+    return not account.active and not signed_in
+
+
+def _card(shapes, hits, s, account, top, now, hover, confirm="",
+          capture_error="", busy=False):
     """One account card: dot, email, ACTIVE chip or Make Active, metric rows.
 
     Hovering a non-active card reveals a small ✕ (hit "remove:<p>:<id>");
@@ -247,15 +313,16 @@ def _card(shapes, hits, s, account, top, now, hover, confirm=""):
     allowed to be TALLER than the normal one-line header — see
     confirm_header_height(): the full identity, un-truncated, is worth a
     one-time height change on an explicit user action; the card's body
-    never reflows because of it.
+    never reflows because of it. While `busy`, nothing that starts a switch
+    or a removal can be pressed.
     """
     provider = getattr(account, "provider", "claude") or "claude"
     ident = account.number if provider == "claude" else account.email
     pid = f"{provider}:{ident}"
     # A stale confirm token can name a card that turned active under it
     # (data refresh) — the active guard here keeps that card unremovable.
-    is_confirm = confirm == pid and not account.active
-    height = card_height(account, confirm=is_confirm)
+    is_confirm = confirm == pid and _removable(account)
+    height = card_height(account, is_confirm, now, capture_error)
     left, right = t.PAD, t.WIDTH - t.PAD
     # The whole card is a non-action hover region (see t.Hit) — appended
     # FIRST so every real button inside it wins hit-testing.
@@ -301,10 +368,11 @@ def _card(shapes, hits, s, account, top, now, hover, confirm=""):
                 f"{account.number}. Signing in as this account re-registers it")
         _button(shapes, hits, s, f"confirm-remove:{pid}", keep_l - 8,
                 button_cy, "Remove", hover=hover, danger=True,
+                enabled=not busy,
                 tooltip=confirm_tip)
         header_h = question_h + t.CARD_INNER_GAP + t.BUTTON_H
         _card_body(shapes, hits, s, account, top, now, inner_l, inner_r,
-                   pid=pid, header_h=header_h)
+                   pid=pid, header_h=header_h, capture_error=capture_error)
         return height
 
     head_cy = top + t.CARD_PAD_V + t.CARD_HEADER_H / 2
@@ -312,7 +380,13 @@ def _card(shapes, hits, s, account, top, now, hover, confirm=""):
     shapes.append(t.Dot(inner_l + t.DOT_R, head_cy, t.DOT_R, dot_color,
                         hollow=model.dot_style(account) == "hollow"))
 
-    if account.active:
+    if model.needs_restore(account):
+        # The login in use is another account's, so "ACTIVE" would be wrong.
+        control_l = _button(shapes, hits, s, f"switch:{account.number}",
+                            inner_r, head_cy, "Restore login", hover=hover,
+                            enabled=not busy,
+                            tooltip=f"Claude Code returns to {account.email}")
+    elif account.active:
         chip_w = t.text_width("ACTIVE", t.SIZE_CHIP, bold=True) + 18
         chip_x = inner_r - chip_w
         shapes.append(t.Box(chip_x, head_cy - t.CHIP_H / 2, chip_w, t.CHIP_H,
@@ -326,7 +400,9 @@ def _card(shapes, hits, s, account, top, now, hover, confirm=""):
         switch_tip = f"Switch agy to {account.email}"
         control_l = _button(shapes, hits, s, f"switch:agy:{account.email}",
                             inner_r, head_cy, "Make Active", hover=hover,
-                            enabled=True, tooltip=switch_tip)
+                            enabled=not busy, tooltip=switch_tip)
+    elif model.signed_out(account):
+        control_l = _chip(shapes, s, inner_r, head_cy, "Signed out", s.text)
     elif provider != "claude":
         # No switcher exists for a ChatGPT login (or agy without a switcher):
         # a remembered account is a read-only card, so the header keeps the
@@ -344,7 +420,8 @@ def _card(shapes, hits, s, account, top, now, hover, confirm=""):
             f"Switch Claude Code to {account.email}")
         control_l = _button(shapes, hits, s, f"switch:{account.number}",
                             inner_r, head_cy, "Make Active", hover=hover,
-                            enabled=not blocked, tooltip=switch_tip)
+                            enabled=not blocked and not busy,
+                            tooltip=switch_tip)
 
     # The plan/device badge used to ride inside account_label as plain text;
     # now it gets its own quiet micro-chip so the address line stays just
@@ -353,15 +430,8 @@ def _card(shapes, hits, s, account, top, now, hover, confirm=""):
     # it is a fact about the account, not something to press.
     badge = model.account_badge(account)
     if badge:
-        badge_w = t.text_width(badge, t.SIZE_CHIP) + 18
-        badge_x = control_l - 8 - badge_w
-        shapes.append(t.Box(badge_x, head_cy - t.CHIP_H / 2, badge_w,
-                            t.CHIP_H, radius=t.CHIP_H / 2,
-                            fill=s.button_disabled))
-        shapes.append(t.Label(badge_x + badge_w / 2, head_cy, badge,
-                              size=t.SIZE_CHIP, anchor="center",
-                              color=s.text_secondary))
-        control_l = badge_x
+        control_l = _chip(shapes, s, control_l - 8, head_cy, badge,
+                          s.text_secondary)
 
     # The ✕ exists only while the pointer is on this card (any of its hover
     # names) and never on the active card — the live login would just be
@@ -370,7 +440,7 @@ def _card(shapes, hits, s, account, top, now, hover, confirm=""):
     # only while hovering (the old behaviour) let a long address wrap to
     # the full width, then re-truncate the instant the pointer arrived
     # (FINDING 4).
-    removable = not account.active
+    removable = _removable(account)
     label_r = control_l - 10 - (t.REMOVE_HIT + 8 if removable else 0)
     on_card = hover in (f"card:{pid}", f"remove:{pid}",
                         f"switch:{account.number}",
@@ -384,7 +454,7 @@ def _card(shapes, hits, s, account, top, now, hover, confirm=""):
         # .help().
         hits.append(t.Hit(f"remove:{pid}", cx - t.REMOVE_HIT / 2,
                           head_cy - t.REMOVE_HIT / 2,
-                          t.REMOVE_HIT, t.REMOVE_HIT,
+                          t.REMOVE_HIT, t.REMOVE_HIT, enabled=not busy,
                           tooltip=f"Remove {account.email} from AI smartbar"))
 
     # One local, used twice: where the address starts and what it may
@@ -408,14 +478,16 @@ def _card(shapes, hits, s, account, top, now, hover, confirm=""):
                       label_r - label_l, t.CARD_HEADER_H,
                       tooltip=account.email))
 
-    _card_body(shapes, hits, s, account, top, now, inner_l, inner_r, pid=pid)
+    _card_body(shapes, hits, s, account, top, now, inner_l, inner_r, pid=pid,
+               capture_error=capture_error)
     return height
 
 
 def _card_body(shapes, hits, s, account, top, now, inner_l, inner_r,
-               pid="", header_h=t.CARD_HEADER_H):
-    """Metric rows, or the explanatory line on a data-less card — shared by
-    the normal header and the (possibly taller) remove-confirm header.
+               pid="", header_h=t.CARD_HEADER_H, capture_error=""):
+    """The explanatory lines (see _notes), then the metric rows — shared by
+    the normal header and the (possibly taller) remove-confirm header. A card
+    without a current reading shows its last one dimmed.
 
     A metric row is two stacked lines: window name, "resets in …", and the
     percentage on the first; the bar on the second. See ROW_LABEL_H's
@@ -424,35 +496,33 @@ def _card_body(shapes, hits, s, account, top, now, inner_l, inner_r,
     sits beside the name rather than over the bar's end.
     """
     body_top = top + t.CARD_PAD_V + header_h + t.CARD_INNER_GAP
-    if not account.metrics:
-        blocked = model.switch_blocked(account)
-        lines = state_lines(account)
-        block_h = t.STATE_ROW_H + (lines - 1) * t.STATE_LINE_H
-        color = s.warning if blocked else s.text_secondary
+    for text, warn, lines in _notes(account, now, capture_error):
+        note_cy = body_top + _note_height(lines) / 2
+        color = s.warning if warn else s.text_secondary
         text_l = inner_l
-        if blocked:
-            # A dead credential is the one data-less state that needs a
-            # glyph as well as a color — warning alone reads as just this
-            # account's usual shade, not "you need to act". Same
-            # icon/gap the countdown's clock uses, reused rather than
-            # giving this its own pair of constants for the same job.
+        if warn:
+            # A state that needs the user gets a glyph as well as a color —
+            # warning alone reads as just this account's usual shade, not
+            # "you need to act". Same icon/gap the countdown's clock uses,
+            # reused rather than giving this its own pair of constants for
+            # the same job.
             shapes.append(t.Glyph("warn", inner_l + t.INLINE_ICON / 2,
-                                  body_top + block_h / 2, t.INLINE_ICON,
-                                  color))
+                                  note_cy, t.INLINE_ICON, color))
             text_l = inner_l + t.INLINE_ICON + t.INLINE_ICON_GAP
-        shapes.append(t.Label(text_l, body_top + block_h / 2,
-                              model.state_text(account) or "No usage data",
+        shapes.append(t.Label(text_l, note_cy, text,
                               size=t.SIZE_CAPTION, color=color,
                               max_width=inner_r - text_l, max_lines=lines))
-        return
+        body_top += _note_height(lines) + t.ROW_GAP
 
+    old = not account.metrics
+    rows = model.old_metrics(account, now) if old else account.metrics
     bar_l, bar_w = inner_l, inner_r - inner_l
     # The reset caption starts one gap past the label column and truncates
     # one gap before the percentage's, so a long countdown can never reach
     # the number over the bar.
     reset_l = inner_l + t.LABEL_W + t.BAR_GAP
     reset_w = (inner_r - t.VALUE_PCT_W - t.BAR_GAP) - reset_l
-    for index, metric in enumerate(account.metrics):
+    for index, metric in enumerate(rows):
         row_top = body_top + index * (t.ROW_H + t.ROW_GAP)
         label_cy = row_top + t.ROW_LABEL_H / 2
         shapes.append(t.Label(inner_l, label_cy, metric.label,
@@ -484,19 +554,32 @@ def _card_body(shapes, hits, s, account, top, now, inner_l, inner_r,
         # ink-with-alpha literal it used to be, because that literal was
         # white and a white readout is invisible on a light card.
         color = s.text_spent if metric.pct >= 100 else s.text
-        shapes.append(t.Label(inner_r, label_cy, f"{round(metric.pct)}%",
+        shapes.append(t.Label(inner_r, label_cy, f"{model.used_pct(metric.pct)}%",
                               size=t.SIZE_ROW_VALUE, bold=True, mono=True,
                               anchor="right", color=color))
 
         bar_top = row_top + t.ROW_LABEL_H + t.ROW_LABEL_GAP
-        _bar(shapes, s, bar_l, bar_top, bar_w, metric, now)
+        _bar(shapes, s, bar_l, bar_top, bar_w, metric, now, old=old)
+
+    saved = model.saved_resets_text(account, now)
+    if saved:
+        line_top = body_top + len(rows) * (t.ROW_H + t.ROW_GAP)
+        line_h = _note_height(1)
+        shapes.append(t.Label(inner_l, line_top + line_h / 2, saved,
+                              size=t.SIZE_CAPTION, color=s.text,
+                              max_width=bar_w))
+        hits.append(t.Hit(f"card:{pid}", inner_l, line_top, bar_w, line_h,
+                          tooltip=SAVED_RESETS_TIP.get(account.provider, "")))
 
 
 def build(snapshot, *, version="", pending_version="", blocked_reason="",
           fetched_at="", stale=False, error="", now=None, hover="",
           provider="", confirm="", action_error="", refreshing=False,
           stale_reason="", scheme=t.DARK,
-          agy_stale=False, agy_stale_reason="") -> t.Layout:
+          agy_stale=False, agy_stale_reason="",
+          openai_stale=False, openai_stale_reason="",
+          loading=False, capture_error="", engine_notice="",
+          engine_updating=False, action_running=False) -> t.Layout:
     """Positioned primitives + hit rects for the whole popover.
 
     `scheme` is the appearance to paint — a t.Scheme, or the name of one
@@ -529,6 +612,14 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
     likewise surfaced on hover of the footer's "update held" label
     (mirrors `.help("Update held back: …")`). Both were previously
     computed and then thrown away (FINDING 7).
+
+    `error` is why there are no Claude accounts to show, and `loading` that
+    their first read has not ended (`snapshot` may already hold the other
+    providers' accounts by then). `capture_error` is why the login in use
+    could not be stored, shown on its card, or above the cards when it has
+    none. `engine_notice` is one line with an Update button (hit
+    "engine:update") on the Claude tab. While `action_running` (a switch or a
+    removal), no other one can be started.
     """
     now = now or datetime.now(timezone.utc)
     s = scheme if isinstance(scheme, t.Scheme) else t.scheme_for(scheme)
@@ -538,10 +629,18 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
     accounts = list(snapshot.accounts) if snapshot is not None else []
     openai = list(getattr(snapshot, "openai", []) or []) if snapshot else []
     agy_accounts = list(getattr(snapshot, "agy", []) or []) if snapshot else []
+    # Claude has something to show without any card, too: that its first read
+    # is still running, or why it failed.
+    claude_waits = (not accounts
+                    and (snapshot is None or loading or bool(error))
+                    and not error.startswith(NOT_INSTALLED))
+    # ... or that a login could not be stored, which nothing else would say.
+    claude_warns = (snapshot is not None and not accounts
+                    and _no_active_text(snapshot, capture_error)[1])
     # Which tabs exist: a provider gets a pill only when it has something to
     # show, and the row itself only when there are two or more tabs.
     tabs = []
-    if accounts:
+    if accounts or claude_waits or claude_warns:
         tabs.append(("claude", "Claude"))
     if openai:
         tabs.append(("openai", "OpenAI"))
@@ -550,14 +649,8 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
     tab_names = [name for name, _ in tabs]
     if provider in tab_names:
         selected = provider
-    elif accounts:
-        selected = "claude"
-    elif openai:
-        selected = "openai"
-    elif agy_accounts:
-        selected = "agy"
     else:
-        selected = "claude"
+        selected = tab_names[0] if tab_names else "claude"
 
     if selected == "agy":
         active_agy = next(
@@ -571,6 +664,10 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
                              else first_agy.fetched_at if first_agy else "")
         header_stale = bool(agy_stale)
         header_stale_reason = agy_stale_reason
+    elif selected == "openai":
+        header_fetched_at = next((a.fetched_at for a in openai if a.active), "")
+        header_stale = openai_stale
+        header_stale_reason = openai_stale_reason
     else:
         header_fetched_at = fetched_at
         header_stale = stale
@@ -695,6 +792,16 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
                           err_cy - t.REMOVE_HIT / 2, t.REMOVE_HIT,
                           t.REMOVE_HIT, tooltip="Dismiss"))
         cursor += block_h + t.CARD_GAP
+    if selected == "claude" and engine_notice:
+        row_cy = cursor + t.BUTTON_H / 2
+        button_l = _button(shapes, hits, s, "engine:update", right, row_cy,
+                           "Updating…" if engine_updating else "Update",
+                           enabled=not engine_updating, hover=hover,
+                           tooltip="Install the newer claude-swap")
+        shapes.append(t.Label(t.PAD, row_cy, engine_notice,
+                              size=t.SIZE_CAPTION, color=s.text,
+                              max_width=button_l - 10 - t.PAD))
+        cursor += t.BUTTON_H + t.CARD_GAP
     forecast = getattr(snapshot, "openai_forecast", None) if snapshot else None
     if selected == "openai" and openai and forecast:
         # The "Tibo reset" odds (core/reset_forecast) — one quiet line above
@@ -721,7 +828,7 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
         cards = openai
     else:
         cards = agy_accounts
-    if snapshot is None:
+    if snapshot is None or (selected == "claude" and claude_waits):
         text_ = error or "Loading usage…"
         lines = _lines_for_width(text_, right - t.PAD)
         block_h = t.STATE_ROW_H + (lines - 1) * t.STATE_LINE_H
@@ -737,16 +844,18 @@ def build(snapshot, *, version="", pending_version="", blocked_reason="",
         # at 2 here too) plus the matching height growth is FINDING 1:
         # NO_ACCOUNTS needs ~355pt in a 308pt slot, and without both it
         # used to middle-truncate into nonsense.
-        text_ = NO_ACCOUNTS if not accounts else UNREGISTERED
+        text_, warns = _no_active_text(snapshot, capture_error)
         lines = _lines_for_width(text_, right - t.PAD)
         block_h = t.STATE_ROW_H + (lines - 1) * t.STATE_LINE_H
         shapes.append(t.Label(t.PAD, cursor + block_h / 2, text_,
-                              size=t.SIZE_CAPTION, color=s.text_secondary,
+                              size=t.SIZE_CAPTION,
+                              color=s.warning if warns
+                              else s.text_secondary,
                               max_width=right - t.PAD, max_lines=lines))
         cursor += block_h + t.CARD_GAP
     for account in cards:
         cursor += _card(shapes, hits, s, account, cursor, now, hover,
-                        confirm) + t.CARD_GAP
+                        confirm, capture_error, action_running) + t.CARD_GAP
     if cards:
         cursor -= t.CARD_GAP
     cursor += t.SECTION_GAP

@@ -8,6 +8,9 @@ import Foundation
 
 struct CswapList: Decodable {
     var accounts: [CswapAccountRaw]?
+    // Each message names the two slots it is about in its text only.
+    var duplicateAccountWarnings: [String]?
+    var lockstepUsageWarnings: [String]?
 }
 
 struct CswapAccountRaw: Decodable {
@@ -18,6 +21,12 @@ struct CswapAccountRaw: Decodable {
     var usageStatus: String?
     var usage: CswapUsageRaw?
     var usageFetchedAt: String?    // when cswap actually read the usage API
+    // Sent by newer engines for an account whose usage read failed.
+    var lastGoodUsage: CswapUsageRaw?
+    var lastGoodFetchedAt: String?
+    var usageError: String?
+    var usageRetryAt: String?
+    var disabled: Bool?
 }
 
 struct CswapUsageRaw: Decodable {
@@ -88,6 +97,8 @@ enum Thresholds {
 enum AccountState {
     static func text(forStatus status: String) -> String {
         switch status {
+        case "capturing":
+            return "Signed in. Loading usage…"
         case "relogin_required":
             return "Re-login required — sign in as this account in Claude Code once"
         case "token_expired":
@@ -98,6 +109,10 @@ enum AccountState {
             return "No stored credentials"
         case "api_key":
             return "API-key account — no subscription usage"
+        case "unavailable":
+            return "Usage not available"
+        case "foreign_credential":
+            return "Claude Code is using another account's login"
         default:
             return "No usage data"
         }
@@ -189,7 +204,19 @@ struct Account: Identifiable, Equatable {
     var provider: String = "claude"
     var plan: String = ""              // OpenAI/AGY cards carry their badge inline
     var stateTextOverride: String = "" // display text computed by Python
+    var savedResetsText: String = ""   // ditto: "1 saved reset, use by 3 Jan"
     var switchable: Bool = false       // true when a switcher can activate this card
+    /// The last reading of an account whose newest usage read failed, and
+    /// when it was taken. Kept apart from `metrics` so that only the card
+    /// shows it: alerts, best switch, the icon and warm-up must not act on
+    /// old figures.
+    var lastGood: [Metric] = []
+    var lastGoodAt: Date?
+    var usageError: String = ""        // why the read failed ("http-429", "timeout")
+    var retryAt: Date?                 // when cswap reads the usage again
+    var disabled: Bool = false         // held out of rotation in cswap
+    var warning: String = ""           // cswap thinks two slots hold one login
+    var sharesLogin: Bool = false      // ... and has proof of it
 
     var id: Int { number }
 
@@ -205,11 +232,83 @@ struct Account: Identifiable, Equatable {
             return stateTextOverride
         }
         if ok { return metrics.isEmpty ? "No usage data" : "" }
-        return AccountState.text(forStatus: status)
+        var text = AccountState.text(forStatus: status)
+        if status == "unavailable" {
+            if usageError == "http-429" { text = "Rate limited" }
+            if let retryAt {
+                text += ". Retry at \(retryAt.formatted(date: .omitted, time: .shortened))"
+            }
+        }
+        return text
     }
+
+    /// The last reading to draw on a card that has no current one, without
+    /// the windows that have reset since: their figure is wrong now, not
+    /// only old. Mirror of model.old_metrics.
+    func oldMetrics(now: Date = Date()) -> [Metric] {
+        guard metrics.isEmpty else { return [] }
+        return lastGood.filter { metric in
+            guard let resets = TimeRemaining.parseISO(metric.resetsAt) else { return true }
+            return resets > now
+        }
+    }
+
+    /// The line on a card without a current reading: its state, and the age
+    /// of the old bars under it. `captureError` is why the login in use could
+    /// not be stored; it replaces "sign in again" on the card of that login,
+    /// where the user has just signed in. With `canSignIn` the card has a
+    /// button that says how. Mirror of model.card_text.
+    func cardText(now: Date = Date(), captureError: String = "",
+                  canSignIn: Bool = false) -> String {
+        var text = stateText.isEmpty ? "No usage data" : stateText
+        if signedOut { text = "No usage left to show" }
+        if canSignIn && status == "relogin_required" { text = "Re-login required" }
+        if !captureError.isEmpty && active && switchBlocked {
+            text = "Login not saved: \(captureError)"
+        }
+        if let lastGoodAt, !oldMetrics(now: now).isEmpty {
+            let end = text.hasSuffix("…") || text.hasSuffix(".") ? "" : "."
+            text += "\(end) \(Self.readAge(lastGoodAt, now: now))"
+        }
+        return text
+    }
+
+    /// "Read 3h 5m ago".
+    static func readAge(_ date: Date, now: Date = Date()) -> String {
+        "Read \(TimeRemaining.span(from: date, to: now)) ago"
+    }
+
+    /// A remembered login that can only be looked at. Its card says so in a
+    /// chip, where the active card says ACTIVE. Mirror of model.signed_out.
+    var signedOut: Bool { status == "signed_out" && !active && !switchable }
+
+    /// The line above the bars about a login two slots share.
+    func warningText(canSignIn: Bool = false) -> String {
+        sharesLogin && !canSignIn ? "\(warning). Sign in again" : warning
+    }
+
+    /// Whether this slot is the one of `login`.
+    func holds(_ login: ClaudeLogin) -> Bool {
+        number > 0 && email == login.email
+            && (orgUuid == login.orgUuid || orgUuid.isEmpty || login.orgUuid.isEmpty)
+    }
+
+    /// Only a new sign-in to this slot helps.
+    var needsSignIn: Bool { provider == "claude" && (switchBlocked || sharesLogin) }
 
     /// Activating this slot would restore a dead stored credential.
     var switchBlocked: Bool { AccountState.switchBlocked(status: status) }
+
+    /// Not a login that is in place: the next read would bring it back. A
+    /// ChatGPT login of another Codex home is in place without being active.
+    /// Mirror of popover_layout._removable.
+    var removable: Bool {
+        !active && !(provider == "openai" && status != "signed_out")
+    }
+
+    /// Claude Code holds another account's login under this one's name.
+    /// Switching to this same slot puts its own login back.
+    var needsRestore: Bool { active && status == "foreign_credential" }
 
     var generalWorst: Metric? {
         metrics.filter { !$0.isScoped }.max(by: { $0.pct < $1.pct })
@@ -294,12 +393,18 @@ struct Account: Identifiable, Equatable {
     /// Resolves the metric a menu-bar readout (`5h` / `7d`) reads: exact key
     /// match first (Claude, OpenAI), else the first non-scoped grouped key
     /// ending in `:<source>` (e.g. `gemini:5h`, `gemini:7d`).
-    private func menuBarMetric(for source: String) -> Metric? {
+    private func windowMetric(for source: String) -> Metric? {
         if let exact = metrics.first(where: { $0.key == source }) {
             return exact
         }
         let suffix = ":\(source)"
         return metrics.first(where: { !$0.isScoped && $0.key.hasSuffix(suffix) })
+    }
+
+    /// The same, for the readout: an account without a 5 hour window reads
+    /// its weekly one instead.
+    private func menuBarMetric(for source: String) -> Metric? {
+        windowMetric(for: source) ?? (source == "5h" ? windowMetric(for: "7d") : nil)
     }
 
     /// The optional text beside the menu-bar icon — mirror of
@@ -357,7 +462,8 @@ struct Account: Identifiable, Equatable {
                 return worst
             }
         }
-        return menuBarMetric(for: source)
+        if let metric = windowMetric(for: source) { return metric }
+        return source == "5h" ? menuBarMetric(for: "7d", scope: scope) : nil
     }
 
     func menuBarLabel(mode: String, source: String, scope: String,
@@ -394,20 +500,101 @@ struct Snapshot: Equatable {
     var activeAccount: Account? { accounts.first(where: { $0.active }) }
 
     /// When cswap last measured usage at the API — the honest "Updated"
-    /// time (the active account's, since that's what /usage shows too).
+    /// time (the active account's, since that's what /usage shows too). nil
+    /// when that account has no reading: another account's time would vouch
+    /// for figures that are not there.
     var dataDate: Date? {
-        activeAccount?.fetchedAt ?? accounts.compactMap { $0.fetchedAt }.max()
+        guard let active = activeAccount else {
+            return accounts.compactMap { $0.fetchedAt }.max()
+        }
+        return active.fetchedAt
     }
 
-    /// Best non-active account to switch to (most headroom), or nil.
+    /// Best non-active account to switch to (most headroom), or nil when each
+    /// of them is used up or held out of rotation.
     var bestSwitch: Account? {
-        accounts.filter { !$0.active && $0.ok && !$0.metrics.isEmpty && !$0.switchBlocked }
+        accounts.filter { !$0.active && $0.ok && !$0.metrics.isEmpty && !$0.disabled
+                && !$0.switchBlocked && $0.worstPct < Thresholds.red }
             .min(by: { $0.worstPct < $1.worstPct })
+    }
+
+    /// The line shown while no account is active, and whether it is a warning.
+    /// Only a save that was tried can have failed: signed out, there is
+    /// nothing to save. Mirror of popover_layout._no_active_text.
+    func noActiveText(
+        captureError: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> (text: String, warns: Bool) {
+        let noAccounts = "No accounts yet — sign in to Claude Code and it will be registered automatically"
+        func idle(_ login: ClaudeLogin?) -> String? {
+            RecapturePolicy.idleReason(for: self, login: login, environment: environment)
+        }
+        if captureError.isEmpty {
+            return (accounts.isEmpty ? noAccounts : "Current login isn't registered", false)
+        }
+        if captureError == idle(ClaudeLogin()) {
+            return (accounts.isEmpty ? noAccounts : captureError, false)
+        }
+        if captureError == idle(nil) { return (captureError, false) }
+        return ("Login not saved: \(captureError)", true)
+    }
+
+    /// Give each account without a reading the last one it had. Newer engines
+    /// send it themselves; this covers the older ones, for as long as the app
+    /// runs. Mirror of model.keep_last_good.
+    mutating func keepLastGood(from previous: Snapshot?) {
+        guard let previous else { return }
+        for index in accounts.indices {
+            let account = accounts[index]
+            guard account.metrics.isEmpty, account.lastGood.isEmpty,
+                  let old = previous.accounts.last(where: {
+                      $0.identity == account.identity
+                  }) else { continue }
+            if !old.metrics.isEmpty, let readAt = old.fetchedAt {
+                accounts[index].lastGood = old.metrics
+                accounts[index].lastGoodAt = readAt
+            } else {
+                accounts[index].lastGood = old.lastGood
+                accounts[index].lastGoodAt = old.lastGoodAt
+            }
+        }
+    }
+
+    /// Put cswap's "two slots hold one login" warnings on the cards. Mirror
+    /// of cswap._mark_warnings.
+    private mutating func markWarnings(_ messages: [String]?, proven: Bool,
+                                       _ text: (String) -> String) {
+        for message in messages ?? [] {
+            let slots = message.matches(of: #/Account-(\d+)/#).prefix(2)
+                .compactMap { Int($0.1) }
+                .compactMap { slot in accounts.firstIndex { $0.number == slot } }
+            guard slots.count == 2 else { continue }
+            for (index, other) in [(slots[0], slots[1]), (slots[1], slots[0])] {
+                accounts[index].warning = text(
+                    accounts[other].email != accounts[index].email
+                        ? accounts[other].email : "slot \(accounts[other].number)")
+                accounts[index].sharesLogin = proven
+            }
+        }
     }
 
     /// The live login's own slot reports a dead stored credential — the
     /// state `cswap add` heals by re-capturing the live credential.
     var needsRecapture: Bool { activeAccount?.switchBlocked == true }
+
+    /// Show the login that `cswap add` is about to store as loading, with a
+    /// card of its own when it has no slot yet. Mirror of
+    /// model.mark_capturing.
+    mutating func markCapturing(_ login: ClaudeLogin?) {
+        if let index = accounts.firstIndex(where: { $0.active }) {
+            accounts[index].status = "capturing"
+        } else if let login, !login.email.isEmpty {
+            accounts.append(Account(number: 0, email: login.email,
+                                    orgUuid: login.orgUuid, active: true,
+                                    ok: false, status: "capturing",
+                                    metrics: [], fetchedAt: nil))
+        }
+    }
 
     static func parse(_ data: Data) throws -> Snapshot {
         let decoded: CswapList
@@ -416,52 +603,69 @@ struct Snapshot: Equatable {
         } catch {
             throw CswapError.badJSON(String(describing: error))
         }
+        // A window without a figure is left out: drawn as 0% it reads as a
+        // free account and becomes the best one to switch to.
+        func rows(_ usage: CswapUsageRaw?) -> [Metric] {
+            var rows: [Metric] = []
+            if let window = usage?.fiveHour, let pct = window.pct {
+                rows.append(Metric(key: "5h", label: "5h", pct: pct,
+                                   resetsAt: window.resetsAt ?? "",
+                                   countdown: window.countdown ?? ""))
+            }
+            if let window = usage?.sevenDay, let pct = window.pct {
+                rows.append(Metric(key: "7d", label: "7d", pct: pct,
+                                   resetsAt: window.resetsAt ?? "",
+                                   countdown: window.countdown ?? ""))
+            }
+            if let window = usage?.spend, let pct = window.pct {
+                // resetsAt/countdown carried through like every other
+                // window: MetricBarRow renders a countdown for whatever
+                // it is given, so dropping them here was the Spend row
+                // showing a reset time on Linux/Windows and nothing on
+                // macOS. Pinned by test_cswap_parity.py's
+                // TestEveryWindowKeepsItsResetTime.
+                rows.append(Metric(key: "spend", label: "Spend", pct: pct,
+                                   resetsAt: window.resetsAt ?? "",
+                                   countdown: window.countdown ?? ""))
+            }
+            for scoped in usage?.scoped ?? [] {
+                guard let pct = scoped.pct else { continue }
+                let name = (scoped.name?.isEmpty == false) ? scoped.name! : "?"
+                rows.append(Metric(key: "scoped:\(name)", label: name, pct: pct,
+                                   resetsAt: scoped.resetsAt ?? "",
+                                   countdown: scoped.countdown ?? ""))
+            }
+            return rows
+        }
         let accounts: [Account] = (decoded.accounts ?? []).map { raw in
             let status = raw.usageStatus ?? ""
             let ok = status == "ok" && raw.usage != nil
-            var metrics: [Metric] = []
-            if ok, let usage = raw.usage {
-                if let window = usage.fiveHour {
-                    metrics.append(Metric(key: "5h", label: "5h",
-                                          pct: window.pct ?? 0,
-                                          resetsAt: window.resetsAt ?? "",
-                                          countdown: window.countdown ?? ""))
-                }
-                if let window = usage.sevenDay {
-                    metrics.append(Metric(key: "7d", label: "7d",
-                                          pct: window.pct ?? 0,
-                                          resetsAt: window.resetsAt ?? "",
-                                          countdown: window.countdown ?? ""))
-                }
-                if let window = usage.spend {
-                    // resetsAt/countdown carried through like every other
-                    // window: MetricBarRow renders a countdown for whatever
-                    // it is given, so dropping them here was the Spend row
-                    // showing a reset time on Linux/Windows and nothing on
-                    // macOS. Pinned by test_cswap_parity.py's
-                    // TestEveryWindowKeepsItsResetTime.
-                    metrics.append(Metric(key: "spend", label: "Spend",
-                                          pct: window.pct ?? 0,
-                                          resetsAt: window.resetsAt ?? "",
-                                          countdown: window.countdown ?? ""))
-                }
-                for scoped in usage.scoped ?? [] {
-                    let name = (scoped.name?.isEmpty == false) ? scoped.name! : "?"
-                    metrics.append(Metric(key: "scoped:\(name)", label: name,
-                                          pct: scoped.pct ?? 0,
-                                          resetsAt: scoped.resetsAt ?? "",
-                                          countdown: scoped.countdown ?? ""))
-                }
+            var account = Account(number: raw.number ?? 0,
+                                  email: raw.email ?? "?",
+                                  orgUuid: raw.organizationUuid ?? "",
+                                  active: raw.active ?? false,
+                                  ok: ok,
+                                  status: status,
+                                  metrics: ok ? rows(raw.usage) : [],
+                                  fetchedAt: TimeRemaining.parseISO(raw.usageFetchedAt ?? ""))
+            account.usageError = raw.usageError ?? ""
+            account.retryAt = TimeRemaining.parseISO(raw.usageRetryAt ?? "")
+            account.disabled = raw.disabled ?? false
+            if !ok, let readAt = TimeRemaining.parseISO(raw.lastGoodFetchedAt ?? "") {
+                account.lastGood = rows(raw.lastGoodUsage)
+                account.lastGoodAt = readAt
             }
-            return Account(number: raw.number ?? 0,
-                           email: raw.email ?? "?",
-                           orgUuid: raw.organizationUuid ?? "",
-                           active: raw.active ?? false,
-                           ok: ok,
-                           status: status,
-                           metrics: metrics,
-                           fetchedAt: TimeRemaining.parseISO(raw.usageFetchedAt ?? ""))
+            return account
         }
-        return Snapshot(accounts: accounts)
+        var snapshot = Snapshot(accounts: accounts)
+        // The proven kind last, so it wins over the one that only compares
+        // usage.
+        snapshot.markWarnings(decoded.lockstepUsageWarnings, proven: false) {
+            "Same usage as \($0). May be one login"
+        }
+        snapshot.markWarnings(decoded.duplicateAccountWarnings, proven: true) {
+            "Same login as \($0)"
+        }
+        return snapshot
     }
 }

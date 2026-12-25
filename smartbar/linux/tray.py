@@ -60,7 +60,7 @@ from gi.repository import AyatanaAppIndicator3 as AppIndicator
 from gi.repository import GLib, Gtk
 
 from smartbar import __version__, presence_client
-from smartbar.core import cswap, paths, portable, presence
+from smartbar.core import cswap, login_watch, paths, portable, presence
 from smartbar.core.panel_tray import SEPARATOR, PanelTray
 from smartbar.paint.tray_icon import render_pills
 
@@ -371,6 +371,8 @@ def main():
         _write_pid_file()
         tray.controller._start_fetch()
         GLib.timeout_add_seconds(tray.interval, tray.controller._tick)
+        GLib.timeout_add_seconds(login_watch.WATCH_SECONDS,
+                                 tray.controller.check_login)
         if presence.enabled():
             GLib.timeout_add_seconds(int(presence.interval()),
                                      tray._presence_tick)

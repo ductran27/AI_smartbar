@@ -24,7 +24,7 @@ before you hit the wall.**
 
 - 🔋 **Glanceable usage.** Twin-pill menu-bar icon fills as you spend, colour-coded green → yellow → red → purple. Read your limit without opening anything.
 - ⚡ **One-click account switch.** `Make Active` to flip your Claude account instantly. New sessions use the new account; running ones keep theirs.
-- 🤖 **Claude + ChatGPT + Gemini.** Claude via [claude-swap](https://github.com/realiti4/claude-swap); ChatGPT/Codex from Codex's local files; Gemini &amp; 3P Claude quotas via Antigravity CLI (`agy`).
+- 🤖 **Claude + ChatGPT + Gemini.** Claude via [claude-swap](https://github.com/realiti4/claude-swap); ChatGPT/Codex from the installed Codex, or its local files; Gemini &amp; 3P Claude quotas via Antigravity CLI (`agy`).
 - 🎛️ **Custom status bar &amp; trackers.** Turn off unused providers in **More options → Trackers**, pin any provider (or **Auto · most constrained**) to the menu bar, and hover for a multi-provider summary.
 - 🖥️ **Cross-platform.** Native SwiftUI on macOS 13+; the same unit-tested panel on Linux and Windows.
 - 🔒 **Local & private.** Usage from Anthropic's API (same as `/usage`) and local files. Credentials never leave your machine.
@@ -72,7 +72,7 @@ That's it — the icon appears in your menu bar within a minute, and updates its
 Yes — Apache 2.0 open source.
 
 **Does it read or upload my Claude credentials?**
-No. It reads usage from Anthropic's own API (the one behind `/usage`) and Codex's local files. Nothing goes anywhere except to the providers' own servers.
+No. It reads usage from Anthropic's own API (the one behind `/usage`) and from the installed Codex, which asks OpenAI. Your credentials and usage go nowhere except to the providers' own servers. The Tibo reset line is fetched from tiboreset.com with no account data, and device counting pushes a device label and a hash of the active account to the git remote (`SMARTBAR_PRESENCE=off` stops it).
 
 **Do I need claude-swap?**
 For Claude, yes — it handles account switching. Sign in to Claude Code once; auto-registration handles the rest. ChatGPT/Codex works with just Codex signed in.
@@ -103,7 +103,7 @@ type %LOCALAPPDATA%\ai-smartbar\tray.log  # Windows (PowerShell)
 
 **Nothing appears on Windows?** See [`docs/windows-bring-up.md`](docs/windows-bring-up.md) for the manual checklist.
 
-**"Re-login required" on an account?** Sign in to Claude Code as that account once; the bar re-captures it automatically. See [Credential lifecycle](#advanced).
+**"Re-login required" on an account?** Press **Sign in** on its card (macOS, claude-swap 1.7+), or sign in to Claude Code as that account once; the bar stores it by itself. See [Credential lifecycle](#advanced).
 
 **Purple means spent** — a metric at 100% used shows purple (not dim).
 
@@ -180,7 +180,7 @@ Numbers are % USED (same scale as /usage). ▌ marks the ACTIVE account.
 - **One-click switching** — `Make Active` flips the account instantly. New sessions pick it up; running ones don't.
 - **Remove an account** — hover a card and click the ✕ that appears. Claude removal runs `cswap remove`; OpenAI removal just forgets the card.
 - **Device presence** (macOS) — hover a card's header to see how many of your devices have that account active right now, all burning the same budget. Only shown if >1 device.
-- **ChatGPT / Codex tab** — automatically appears when you sign in with Codex. Read-only (no switch); numbers update as Codex works, with fire-once threshold notifications at the red threshold. Remembers signed-out accounts and forgets them on hover.
+- **ChatGPT / Codex tab** — automatically appears when you sign in with Codex. Read-only (no switch); numbers update every 3 minutes, with fire-once threshold notifications at the red threshold. Remembers signed-out accounts and forgets them on hover.
 - **⌃⌥A hotkey** (macOS/Windows) to open the panel from anywhere (no permission needed).
 - **Adaptive polling** — 60s when something is near a limit, 180s when calm. Respects claude-swap's per-account budget; never exceeds the API rate limit.
 - **Self-updating** — every device checks at login and every 6 hours. A red dot appears on the icon when an update is waiting; click **Update to vX.Y.Z** to apply it. Rolls back if it fails, never touches uncommitted work.
@@ -222,18 +222,21 @@ EOF
 | `SMARTBAR_RED` | 90 | Turn dark red + notify at or above this % used |
 | `SMARTBAR_PLANS` | on | `off` hides subscription badges |
 | `SMARTBAR_OPENAI` | on | `off` hides the ChatGPT/Codex tab |
-| `SMARTBAR_OPENAI_FORECAST` | on | `off` hides the OpenAI tab's "Tibo reset" odds (the only network call it makes) |
+| `SMARTBAR_OPENAI_FORECAST` | on | `off` hides the OpenAI tab's "Tibo reset" odds |
 | `SMARTBAR_AGY` | on | `off` hides the Antigravity CLI (Gemini) tab |
 | `SMARTBAR_AGY_INTERVAL` | 180 | Minimum seconds between background `agy` polls (min 30) |
 | `SMARTBAR_WARMUP_AGY` | on | Gemini warmup groups: `on` (both), `gemini`, `3p`/`claude`, or `off` |
 | `SMARTBAR_UPDATE` | on | `off` disables self-updating |
 | `SMARTBAR_UPDATE_INTERVAL` | 21600 | Seconds between update checks (min 300) |
 | `SMARTBAR_PRESENCE` | on | `off` disables device counting |
+| `SMARTBAR_PRESENCE_LABEL` | `mac`, `linux` or `win` | Name this device shows under in the device count |
 | `SMARTBAR_WARMUP_DAILY_CAP` | 6 | Max warmup pings per account per day |
 | `SMARTBAR_CSWAP` | – | Path override for cswap binary |
 | `SMARTBAR_CLAUDE` | – | Path override for claude CLI |
-| `SMARTBAR_CODEX_HOME` | ~/.codex | Where Codex CLI keeps its files |
+| `SMARTBAR_CODEX_HOME` | `CODEX_HOME`, else ~/.codex | Where Codex CLI keeps its files |
 | `SMARTBAR_AGY_BIN` | – | Path override for `agy` CLI binary |
+| `SMARTBAR_CODEX_BIN` | – | Path override for the `codex` CLI binary |
+| `SMARTBAR_OPENAI_LIVE` | on | `off` never starts Codex and reads only its local files |
 | `SMARTBAR_AGY_SWITCHER` | – | Path or command for a companion Gemini/`agy` account switcher CLI (enables **Make Active** on Gemini cards) |
 | `SMARTBAR_WARMUP_AGY_GEMINI_MODEL` | – | Model override for Gemini-group warmup pings |
 | `SMARTBAR_WARMUP_AGY_3P_MODEL` | – | Model override for Claude-group warmup pings via `agy` |
@@ -251,18 +254,19 @@ See [Configuration](#configuration-environment-variables) — put everything in 
 ai-smartbar --presence-status
 ```
 
-Shows device names (format: `platform-hostname`) and which account each is using. Each device publishes a git ref under `refs/smartbar/` every 5 minutes; only the hash is stored, never addresses or credentials. Disabled with `SMARTBAR_PRESENCE=off`.
+Shows each device as `mac`, `linux` or `win`, or by the name you set in `SMARTBAR_PRESENCE_LABEL`, and which account each is using. Each device publishes a git ref under `refs/smartbar/` every 5 minutes. It holds that label, a random device id, the time and a hash of the active account, never the computer name, an address or a credential. Disabled with `SMARTBAR_PRESENCE=off`.
 
 ### The OpenAI tab
 
-When you sign in with `codex login` or the ChatGPT desktop app, an **OpenAI** tab appears alongside Claude. Shows usage for every ChatGPT/Codex account. Usage is read entirely from Codex's local files — no credentials touched.
+When you sign in with `codex login` or the ChatGPT desktop app, an **OpenAI** tab appears alongside Claude. Shows usage for every ChatGPT/Codex account. The limits come from the installed Codex (`codex app-server`), which asks OpenAI with its own login. Without an answer they come from Codex's local session files. When an account has saved resets, its card says how many and until when; the app never uses one.
 
 Above the cards, a **Tibo reset** line shows the odds that Tibo (@thsottiaux) resets everyone's Codex limits early, e.g. `Tibo reset: 11% in 24h, 20% in 48h` with the forecast's confidence on the right. It comes from the unofficial [tiboreset.com](https://tiboreset.com/forecast) forecast, fetched at most once an hour with no account data sent; hover it for the last reset and the usual reset window, click it to open the site. Turn it off with `SMARTBAR_OPENAI_FORECAST=off`.
 
 **Differences from Claude:**
-- Numbers update *while Codex is running*, then hold still. No polling.
+- Numbers are read every 3 minutes, whether Codex is running or not. Offline, the last ones stay, with their time.
 - No "Make Active" (claude-swap has no Codex equivalent). The live login wears the ACTIVE chip.
 - Signed-out accounts are remembered and shown as read-only, with a ✕ to forget them (nothing is deleted from `~/.codex`).
+- A second Codex home beside `~/.codex` (such as `~/.codex-2`, used with `CODEX_HOME`) gets its own card.
 
 Disable with `SMARTBAR_OPENAI=off`.
 
@@ -336,15 +340,20 @@ Bumps the version, commits, pushes to `main`, then creates and pushes the `vX.Y.
 
 ### Credential lifecycle
 
-**The problem:** Anthropic rotates OAuth refresh tokens. Claude Code keeps the live login current, but claude-swap's per-slot backup only has what was stored at `add` time. Once tokens rotate past the backup, the backup dies (`invalid_grant`).
+**The problem:** Anthropic rotates OAuth refresh tokens. Claude Code replaces the live token about every 8 hours, but claude-swap's copy of that account is only as new as the last time it was stored. The next `/login` overwrites the live token, and if the copy is an older one, that account is signed out for good (`invalid_grant`).
 
 **What the bar does:**
 
-- **Register:** Sign into Claude Code with a new account; it's added within ≤60s (instantly on popover open).
-- **Heal:** If the ACTIVE slot's credential dies, the bar runs `cswap add` immediately and brings it back.
-- **Rotation:** claude-swap 0.26+ moves the active slot's backup to each rotated token itself, after checking whose token it is. Upgrade with `uv tool upgrade claude-swap` (or `pipx upgrade claude-swap`).
+- **Rotation:** Every poll compares the live token with the stored copy. When they differ, Anthropic is asked whose token it is, and it is stored only if that matches the account Claude Code is signed in to.
+- **New login:** The bar looks at Claude Code's config every 5 seconds. A login to another account is fetched, stored and shown within seconds, with "Signed in. Loading usage…" on its card meanwhile.
+- **Heal:** If the ACTIVE account's stored copy is dead, the live login is stored again. A failed attempt is repeated after 20 s, 1 min, 5 min and then every 10 min, per login, and the card says why it failed.
+- **One at a time:** All claude-swap runs of the app (polls, switches, removals) wait for each other; warmup pings run beside them, because two at once can spend the same token twice.
 
-**If an inactive slot dies:** You need to sign in to Claude Code as that account once (`/login`); the bar re-captures it automatically. Until then, its card shows "Re-login required" and the switch button is disabled.
+**claude-swap version:** 1.7 or newer is needed for the full protection, including accounts used through `cswap run`. With an older one the popover shows an update line; the same update runs from a terminal with `ai-smartbar --update-engine`, which installs the release this app was tested with (currently 1.8.0).
+
+**Adding accounts:** On macOS with claude-swap 1.7+, **Add account** in the menu opens `cswap login` in Terminal. It signs in to the new account without touching the login Claude Code is using, so nothing can be lost. `/login` in Claude Code works too.
+
+**If an inactive account dies:** Press **Sign in** on its card (macOS, claude-swap 1.7+), or sign in to Claude Code as that account once with `/login`. Until then its card shows "Re-login required" and the switch button is disabled.
 
 **Multi-machine:** Sign in on each machine once (auto-registration handles it). Do NOT copy claude-swap backups between machines — two machines refreshing the same grant rotate each other's tokens dead.
 
@@ -354,13 +363,13 @@ AI smartbar stays credential-free: by default, the Gemini tab reads `agy login -
 
 - `<switcher> list --json` → prints `{"accounts": [{"email": "you@gmail.com", "active": true, "plan": "Pro", "switchable": true}, ...]}` (AI smartbar merges in live/cached `agy usage --json` metrics automatically)
 - `<switcher> switch <email>` → activates that saved account (exit `0` on success; stderr message on failure)
-- `<switcher> remove <email>` → deletes a saved inactive account (exit `0` on success)
+- `<switcher> remove <email>` → deletes a saved inactive account (exit `0` on success; stderr message on failure). AI smartbar runs `agy login --status` and `list --json` first, never removes the live account, and calls `remove` only for accounts in that list
 
 ### Auto window-starter
 
 The Claude 5-hour window starts at your **first message** — keeping one running means resets come as early as possible.
 
-The warmup agent checks every 10 minutes. For every registered Claude account whose 5h window is idle, it sends one minimal ping (`claude -p "."`) via `cswap run` — just enough to start the window. When `agy` is installed and signed in, it also warms idle 5h windows for the active Gemini account (both Gemini and Claude groups by default; configure via `SMARTBAR_WARMUP_AGY`).
+The warmup agent checks every 10 minutes. For every registered Claude account whose 5h window is idle, it sends one minimal ping (`claude -p "."`) via `cswap run` — just enough to start the window. Accounts that are not active are pinged only with claude-swap 1.7 or later, because older versions can lose a token that a ping refreshed. When `agy` is installed and signed in, it also warms idle 5h windows for the active Gemini account (both Gemini and Claude groups by default; configure via `SMARTBAR_WARMUP_AGY`).
 
 ```bash
 # Opt in (macOS):
@@ -373,9 +382,9 @@ The warmup agent checks every 10 minutes. For every registered Claude account wh
 */10 * * * * ~/tools/AI_smartbar/bin/ai-smartbar --warmup-once
 ```
 
-**In-app controls (macOS):** Open **More options → Warmup** to check today's ping summary, pause or resume scheduled warmups, pick quiet hours (`23:00–05:00`, `22:00–06:00`, `00:00–07:00`, or Off), set Gemini warmup scope, or click **Warm up idle windows now** to start any idle 5h windows immediately.
+**In-app controls (macOS):** Open **More options → Warmup** to check today's ping summary, pause or resume scheduled warmups, pick quiet hours (`23:00–05:00`, `22:00–06:00`, `00:00–07:00`, or Off), set Gemini warmup scope, or click **Warm up idle windows now** to start any idle 5h windows immediately. The schedule controls stay off until the agent is installed.
 
-**Gates before pinging:** window is actually idle, usage data is fresh (≤30 min), 30-min per-account cooldown, daily cap (`SMARTBAR_WARMUP_DAILY_CAP`), optional quiet hours (`SMARTBAR_WARMUP_QUIET`), and 3-failure brake. All attempts are logged to `~/.cache/ai-smartbar/warmup.log`.
+**Gates before pinging:** window is actually idle, weekly limit not reached, usage data is fresh (≤30 min), 30-min per-account cooldown, daily cap (`SMARTBAR_WARMUP_DAILY_CAP`), optional quiet hours (`SMARTBAR_WARMUP_QUIET`), and 3-failure brake. All attempts are logged to `~/.cache/ai-smartbar/warmup.log`.
 
 Each ping spends a sliver of your general budgets — that's the cost of the earlier reset.
 
@@ -383,7 +392,7 @@ Each ping spends a sliver of your general budgets — that's the cost of the ear
 
 claude-swap's `cswap list --json` serves its local usage store. Real API fetches run on an adaptive per-account plan under Anthropic's rate limit (roughly 20/hour against a ~28–30/hour cap). Each poll is one combined process that primes the store and serves the list — no more than one process per poll.
 
-A fresh-and-not-yet-due account is never re-fetched, so the budget holds. Combined with refresh-on-open, refresh-on-wake, and refresh-on-switch triggers, the display tracks `/usage` within the active poll plan.
+A fresh-and-not-yet-due account is never re-fetched, and an account that Anthropic has just refused is left to the slower plan claude-swap makes for it, so the budget holds. Combined with refresh-on-open, refresh-on-wake, and refresh-on-switch triggers, the display tracks `/usage` within the active poll plan.
 
 Full audit: see `docs/superpowers/specs/` for design docs.
 

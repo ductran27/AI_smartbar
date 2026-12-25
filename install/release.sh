@@ -160,8 +160,10 @@ echo "(or immediately via the popover's upgrade button / 'ai-smartbar --update')
 
 if [[ "$GH" == "1" ]]; then
   if command -v gh >/dev/null; then
+    # Not Latest yet: the DMG updater reads its feed from the latest release,
+    # and the release-dmg workflow has still to attach it.
     gh release create "v$NEW" --repo "$GH_REPO" \
-      --verify-tag --title "v$NEW" --generate-notes \
+      --verify-tag --title "v$NEW" --generate-notes --latest=false \
       || echo "WARNING: gh release failed; the tag is pushed, so updates still work." >&2
   else
     echo "WARNING: gh not installed — tag pushed, no GitHub release created." >&2

@@ -26,6 +26,7 @@ import re
 import unittest
 
 import smartbar
+from smartbar.core import cswap, engine
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(smartbar.__file__)))
 PY_SOURCE = os.path.join(REPO, "smartbar", "core", "cswap.py")
@@ -75,6 +76,32 @@ class TestSnippetsHaveNotDrifted(unittest.TestCase):
     def test_the_combined_snippet_is_identical_in_both_languages(self):
         self.assertEqual(swift_literal("combinedCode"),
                          python_literal("COMBINED_CODE"))
+
+    def test_the_keep_and_add_snippets_are_identical_in_both_languages(self):
+        self.assertEqual(swift_literal("keepCode"), python_literal("KEEP_CODE"))
+        self.assertEqual(swift_literal("addCode"), python_literal("ADD_CODE"))
+
+    def test_both_apps_leave_the_same_accounts_alone(self):
+        self.assertEqual(swift_literal("dueCode"), python_literal("DUE_CODE"))
+
+    def test_both_apps_lock_the_same_file_for_as_long(self):
+        with open(SWIFT_SOURCE, encoding="utf-8") as handle:
+            swift = handle.read()
+        self.assertIn(f'laneFile = "{cswap.LANE_FILE}"', swift)
+        self.assertIn(f"timeoutSeconds: Double = {cswap.TIMEOUT}", swift)
+        self.assertIn(f"laneWaitSeconds: Double = {cswap.LANE_WAIT}", swift)
+        self.assertIn(
+            f"combinedRetrySeconds: Double = {cswap.COMBINED_RETRY:.0f}", swift)
+        self.assertGreater(cswap.LANE_WAIT, cswap.TIMEOUT)
+
+    def test_both_apps_want_the_same_engine(self):
+        path = os.path.join(os.path.dirname(SWIFT_SOURCE), "Engine.swift")
+        with open(path, encoding="utf-8") as handle:
+            swift = handle.read()
+        self.assertIn(f"minVersion = {list(engine.MIN_VERSION)}", swift)
+        self.assertIn(f'target = "{engine.TARGET}"', swift)
+        self.assertIn('return "Update claude-swap \\(version) to \\(target)"',
+                      swift)
 
     def test_the_scraper_actually_found_something(self):
         """Guard against a regex that silently matches nothing.

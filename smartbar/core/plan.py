@@ -11,6 +11,7 @@ import glob
 import json
 import os
 import re
+import sys
 
 from smartbar.core.model import account_identity
 
@@ -35,8 +36,20 @@ def enabled() -> bool:
 
 
 def backup_dir() -> str:
-    return os.path.expanduser(
-        os.environ.get("SMARTBAR_CSWAP_BACKUP_DIR", "") or DEFAULT_BACKUP_DIR)
+    """claude-swap's data folder, found by claude-swap's own rule.
+
+    On Linux and WSL it is $XDG_DATA_HOME/claude-swap, and claude-swap moves
+    an older ~/.claude-swap-backup there, so that one counts only while it
+    still exists. Everywhere else it is ~/.claude-swap-backup."""
+    override = os.environ.get("SMARTBAR_CSWAP_BACKUP_DIR", "")
+    legacy = os.path.expanduser(override or DEFAULT_BACKUP_DIR)
+    if (override or not sys.platform.startswith("linux")
+            or os.path.exists(legacy)):
+        return legacy
+    data = os.path.expanduser(os.environ.get("XDG_DATA_HOME", ""))
+    if not os.path.isabs(data):     # unset, empty or relative: ignored
+        data = os.path.expanduser("~/.local/share")
+    return os.path.join(data, "claude-swap")
 
 
 def claude_json_path() -> str:

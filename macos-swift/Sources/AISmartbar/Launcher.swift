@@ -147,16 +147,18 @@ enum Launcher {
     }
 
     /// Run the launcher and return its raw stdout, or nil on any failure
-    /// (missing checkout, launch error). A run past `timeoutSeconds` is
-    /// killed and yields whatever it printed, which then fails to decode.
-    static func run(_ args: [String]) -> Data? {
+    /// (missing checkout, launch error). A run past `timeout` is killed and
+    /// yields whatever it printed, which then fails to decode.
+    static func run(_ args: [String],
+                    timeout: TimeInterval = timeoutSeconds) -> Data? {
         guard let process = process(args) else { return nil }
-        return try? ProcessRunner.run(process, timeout: timeoutSeconds).stdout
+        return try? ProcessRunner.run(process, timeout: timeout).stdout
     }
 
     /// Run the launcher and decode its stdout as a JSON object, or nil.
-    static func json(_ args: [String]) -> [String: Any]? {
-        guard let data = run(args) else { return nil }
+    static func json(_ args: [String],
+                     timeout: TimeInterval = timeoutSeconds) -> [String: Any]? {
+        guard let data = run(args, timeout: timeout) else { return nil }
         return (try? JSONSerialization.jsonObject(with: data))
             as? [String: Any]
     }

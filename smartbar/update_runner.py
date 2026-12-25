@@ -5,8 +5,8 @@ timer (every 6 h and at login), from the popover's upgrade button, or by
 hand. All decisions live in smartbar/core/update.py; this file only
 executes them — and it is deliberately TRANSACTIONAL, because a bad
 release must never be able to leave a device with no menu bar at all: the
-app bundle is backed up, and any install or verification failure rolls the
-checkout and the binary back and restarts the old app.
+app bundle is backed up, and any install or verification failure of the app
+rolls the checkout and the binary back and restarts the old app.
 
 The apply step re-runs whichever real installers this device has, since
 they already rebuild, rewrite the launchd/systemd units and restart. That
@@ -17,6 +17,7 @@ README used to ask for.
 from __future__ import annotations
 
 import contextlib
+import glob
 import json
 import logging
 import os
@@ -39,6 +40,7 @@ LOG_FILE = os.path.join(CACHE_DIR, "update.log")
 INSTALL_TIMEOUT = 1200   # a cold `swift build -c release` is genuinely slow
 FETCH_FAILURE_NOTIFY_AT = 3   # consecutive failed fetches before notifying
 VERIFY_TIMEOUT = 30
+SETTLE = 5               # seconds a new app process must live to count
 RELEASE_NOTES_TIMEOUT = 5    # a slow GitHub must never stall the update pass
 RELEASE_NOTES_MAX_CHARS = 200
 
@@ -370,26 +372,52 @@ def backup_bundle() -> bool:
     return True
 
 
+def _app_binary() -> str:
+    return os.path.join(APP_BUNDLE, "Contents", "MacOS", "AISmartbar")
+
+
+def linux_timer() -> bool:
+    """Whether install/linux.sh has set up the update timer or cron line."""
+    if os.path.exists(os.path.expanduser(
+            "~/.config/systemd/user/ai-smartbar-update.timer")):
+        return True
+    try:
+        listed = subprocess.run(["crontab", "-l"], capture_output=True,
+                                text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return "ai-smartbar --update" in listed
+
+
 def restore_bundle() -> bool:
     """Put the known-good bundle back; True only if it is actually there after.
 
     Returns a bool for the same reason backup_bundle() above does -- the
-    caller has to know. The rmtree() runs BEFORE the move that can fail, so
+    caller has to know. The bad bundle goes BEFORE the move that can fail, so
     a failed restore leaves no bundle at all, and run_once()'s rollback arm
     would otherwise walk straight on to kickstart() a LaunchAgent whose
-    program it has just deleted. That is precisely the "a bad release must
-    never leave a device with no menu bar" outcome this module exists to
-    prevent, reached through the code written to prevent it.
+    program is gone. That is precisely the "a bad release must never leave a
+    device with no menu bar" outcome this module exists to prevent, reached
+    through the code written to prevent it.
+
+    The bad bundle is renamed aside, not deleted in place: one file that
+    cannot be deleted would leave the folder there, and the move would then
+    put the backup inside it.
     """
     if not os.path.isdir(BUNDLE_BACKUP):
         return False
-    shutil.rmtree(APP_BUNDLE, ignore_errors=True)
+    for old in glob.glob(glob.escape(APP_BUNDLE) + ".broken*"):
+        shutil.rmtree(old, ignore_errors=True)
+    broken = f"{APP_BUNDLE}.broken-{time.time_ns()}"    # an old one may be stuck
     try:
+        if os.path.isdir(APP_BUNDLE):
+            os.rename(APP_BUNDLE, broken)
         shutil.move(BUNDLE_BACKUP, APP_BUNDLE)
     except OSError:
         log.exception("could not restore the app bundle")
         return False
-    return True
+    shutil.rmtree(broken, ignore_errors=True)
+    return os.access(_app_binary(), os.X_OK)
 
 
 def drop_backup() -> None:
@@ -417,6 +445,30 @@ def agent_status(label: str):
     return pid, last
 
 
+def agent_loaded(label: str) -> bool:
+    """False only when launchd answers that it does not have the job.
+
+    Asks the login session by name: `launchctl list` answers for the
+    caller's own session, which over ssh is another one."""
+    try:
+        proc = subprocess.run(["/bin/launchctl", "print",
+                               f"gui/{os.getuid()}/{label}"],
+                              capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    return proc.returncode == 0
+
+
+def bootstrap(label: str) -> None:
+    """Load a LaunchAgent that launchd does not have."""
+    try:
+        subprocess.run(["/bin/launchctl", "bootstrap", f"gui/{os.getuid()}",
+                        os.path.join(AGENT_DIR, label + ".plist")],
+                       capture_output=True, timeout=60, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        log.exception("could not load %s", label)
+
+
 def kickstart(label: str) -> None:
     """Restart a LaunchAgent job — brings a restored binary back up."""
     if sys.platform == "win32":
@@ -429,9 +481,11 @@ def kickstart(label: str) -> None:
         log.warning("kickstart() has no launchctl equivalent on win32")
         return
     try:
-        subprocess.run(["/bin/launchctl", "kickstart", "-k",
-                        f"gui/{os.getuid()}/{label}"],
-                       capture_output=True, timeout=60, check=False)
+        done = subprocess.run(["/bin/launchctl", "kickstart", "-k",
+                               f"gui/{os.getuid()}/{label}"],
+                              capture_output=True, timeout=60, check=False)
+        if done.returncode != 0:
+            bootstrap(label)    # kickstart cannot start an unloaded job
     except (OSError, subprocess.TimeoutExpired):
         # agent_status(), run_installer() and verify() all already catch this
         # pair; this call did not. It is reached from run_once()'s rollback
@@ -511,7 +565,39 @@ def run_installer(key: str, channel: str = "",
     return ""
 
 
-def verify(targets) -> str:
+def app_down(was_loaded: bool = True) -> str:
+    """"" when launchd keeps the menu bar app running, else why it does not.
+
+    A pid counts only once it is still there SETTLE seconds later: a binary
+    that crashes just after launch has one too. `was_loaded` is False when
+    launchd did not have the agent before the update either: someone who
+    switched the login item off starts the app by hand, and that is no fault
+    of the update."""
+    previous, loaded_here = None, False
+    for _ in range(6):
+        pid, last = agent_status(APP_LABEL)
+        if pid and pid == previous:
+            return ""
+        if not pid:
+            if last:
+                return f"app exited immediately (status {last})"
+            if not agent_loaded(APP_LABEL):
+                if not was_loaded:
+                    log.info("app agent was not loaded before the update either")
+                    return ""
+                if loaded_here:
+                    return "app agent is not loaded"
+                loaded_here = True
+                bootstrap(APP_LABEL)
+        previous = pid
+        time.sleep(SETTLE if pid else 2)
+    # Loaded, no steady pid and no failure status: don't roll back a healthy
+    # update on a launchctl reporting quirk — just say so in the log.
+    log.warning("app agent reported no steady pid after restart")
+    return ""
+
+
+def verify(targets, was_loaded: bool = True) -> str:
     """"" when the updated device looks alive, else why it does not.
 
     The Windows half of this is a deliberate no-op, and that is the D6
@@ -540,21 +626,13 @@ def verify(targets) -> str:
         return (f"`ai-smartbar --version` exited {proc.returncode}: "
                 + (proc.stderr or "").strip()[:160])
     if "macos_swift" in targets:
-        binary = os.path.join(APP_BUNDLE, "Contents", "MacOS", "AISmartbar")
-        if not os.access(binary, os.X_OK):
+        if not os.access(_app_binary(), os.X_OK):
             return "app binary missing after build"
-        # A binary that crashes on launch is the case that would brick the
-        # menu bar: launchd then reports no PID and a non-zero exit status.
-        for _ in range(6):
-            pid, last = agent_status(APP_LABEL)
-            if pid:
-                return ""
-            if last:
-                return f"app exited immediately (status {last})"
-            time.sleep(2)
-        # No pid and no failure status: don't roll back a healthy update on
-        # a launchctl reporting quirk — just say so in the log.
-        log.warning("app agent reported no pid after restart")
+        # A binary that crashes on launch, or an agent that did not load, is
+        # the case that would leave the device with no menu bar.
+        down = app_down(was_loaded)
+        if down:
+            return down
     if sys.platform == "win32" and "windows" in targets:
         # See the docstring above: no reliable stdlib-only tray liveness
         # check exists, so this is intentionally "trust --version and move
@@ -697,15 +775,17 @@ def run_once(*, reset: bool = False, force: bool = False,
 
     present = present_installers()
     targets = update.apply_targets(present)
-    # Only darwin can cheaply prove the opt-out (the agent is a plist this
-    # probe already read); elsewhere the installers keep their own defaults.
-    no_auto = sys.platform == "darwin" and not present.get("update_agent")
+    # A device that opted out of updating itself stays that way. On Windows
+    # the installer keeps its own default.
+    no_auto = ((sys.platform == "darwin" and not present.get("update_agent"))
+               or (sys.platform.startswith("linux") and not linux_timer()))
     log.info("applying %s via: %s", plan.target_ref,
              ", ".join(targets) or "no installers detected")
     notify("AI smartbar",
            f"Updating to {plan.target_version or plan.target_ref[:8]}…")
     prev_head, prev_branch = repo.head, repo.branch
     bundled = backup_bundle() if "macos_swift" in targets else False
+    was_loaded = agent_loaded(APP_LABEL) if "macos_swift" in targets else True
 
     try:
         rescue = update_git.checkout(plan, reset=reset)
@@ -736,21 +816,31 @@ def run_once(*, reset: bool = False, force: bool = False,
                 log.error("--reset could not park local changes (git stash create "
                           "failed); they are gone")
 
-    failure = ""
+    failure = side_failure = ""
     for key in targets:
         failure = run_installer(key, channel=channel, no_auto_update=no_auto)
+        if failure and key in update.SIDE_AGENTS:
+            # The app itself is fine; the next update runs this one again.
+            log.warning("%s — keeping the app update", failure)
+            side_failure, failure = failure, ""
         if failure:
             break
     if not failure:
-        failure = verify(targets)
+        failure = verify(targets, was_loaded)
 
     if failure:
         log.error("update to %s failed: %s — rolling back", plan.target_ref, failure)
         update_git.restore(prev_head, prev_branch)
+        outcome = "rolled back"
         if bundled:
             if restore_bundle():  # the previous binary, already known good
                 kickstart(APP_LABEL)
+                down = app_down(was_loaded)
+                if down:
+                    log.error("restored app is not running: %s", down)
+                    outcome = "rolled back, app not running"
             else:
+                outcome = "rolled back, app not running"
                 # Nothing to restart: kickstarting the agent now would only
                 # respawn a job whose program is missing, in a loop.
                 log.error("app bundle not restored — leaving the agent down")
@@ -762,7 +852,7 @@ def run_once(*, reset: bool = False, force: bool = False,
                                      channel=channel))
         save_state(state)
         notify("AI smartbar update failed",
-               f"{plan.target_ref}: {failure[:110]} — rolled back "
+               f"{plan.target_ref}: {failure[:110]} — {outcome} "
                f"(attempt {streak} of {update.MAX_REF_FAILURES})")
         return 1
 
@@ -777,6 +867,8 @@ def run_once(*, reset: bool = False, force: bool = False,
     save_state(state)
     log.info("updated to %s (version %s)", plan.target_ref, new_version)
     body = f"Now on {plan.target_version or plan.target_ref[:8]} — app restarted"
+    if side_failure:
+        body += f"\n{side_failure[:110]}"
     notes = _release_notes(plan, channel, prev_head, new_repo.head)
     if notes:
         body += f"\n{notes}"

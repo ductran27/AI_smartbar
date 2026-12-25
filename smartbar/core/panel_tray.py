@@ -72,20 +72,32 @@ class PanelTray:
     def _popover_layout(self, hover=""):
         """Fresh layout for the panel — the builder the macOS popover mirrors."""
         c = self.controller
-        agy_err = getattr(c.snapshot, "agy_error", "") if c.snapshot else ""
+        snap = c.snapshot
+        accounts = snap.accounts if snap else []
+        tracks_claude = c.tracker_enabled("claude")
+        agy_err = getattr(snap, "agy_error", "") if snap else ""
+        openai_err = getattr(snap, "openai_error", "") if snap else ""
         return popover_layout.build(
-            c.snapshot, version=__version__,
+            snap, version=__version__,
             pending_version=c.update_pending,
             blocked_reason=c.update_blocked,
-            fetched_at=c.snapshot.fetched_at if c.snapshot else "",
-            stale=bool(c.failures and c.snapshot),
-            error=c.last_error if c.snapshot is None else "",
+            fetched_at=snap.fetched_at if snap else "",
+            stale=bool(c.failures and accounts),
+            error="" if accounts else c.last_error,
+            # The first beat follows the first cswap answer, so until then an
+            # empty list only means that Claude has not been read yet.
+            loading=tracks_claude and not c.presence_started,
             hover=hover, provider=self.provider, confirm=self.confirm,
             action_error=c.action_error, refreshing=c.refreshing,
             stale_reason=c.last_error,
-            agy_stale=bool(c.snapshot and getattr(c.snapshot, "agy", None)
-                           and agy_err),
-            agy_stale_reason=agy_err)
+            agy_stale=bool(snap and getattr(snap, "agy", None) and agy_err),
+            agy_stale_reason=agy_err,
+            openai_stale=bool(snap and snap.openai and openai_err),
+            openai_stale_reason=openai_err,
+            capture_error=c.capture_error if tracks_claude else "",
+            engine_notice=c.engine_notice,
+            engine_updating=c.engine_updating,
+            action_running=c.action_running)
 
     def _on_popover_action(self, name):
         """Route a hit-tested click from the panel (always on the UI thread:
@@ -94,9 +106,11 @@ class PanelTray:
             self._quit()
             return
         if name == "refresh":
-            self.controller._start_fetch()
+            self.controller.refresh_now()
         elif name == "update":
             self._on_update()
+        elif name == "engine:update":
+            self.controller.update_engine()
         elif name == "dismiss-error":
             self.controller.action_error = ""
         elif name.startswith("tab:"):
@@ -141,6 +155,9 @@ class PanelTray:
             rows.append(MenuRow("Loading…" if c.failures == 0
                                 else "cswap error — see tray.log"))
         else:
+            if c.failures and not c.snapshot.accounts:
+                # Only the other providers have been read.
+                rows.append(MenuRow("cswap error — see tray.log"))
             stale = "  (stale)" if c.failures else ""
             for acct in c.snapshot.accounts:
                 label = model.menu_row(acct) + (stale if acct.active else "")
@@ -176,7 +193,7 @@ class PanelTray:
             rows.append(MenuRow(
                 f"◎ Status bar: {sel_label}",
                 self._on_cycle_status_provider))
-        rows.append(MenuRow("⟳ Refresh now", c._start_fetch))
+        rows.append(MenuRow("⟳ Refresh now", c.refresh_now))
         # Asks the REMOTE whether a release exists, which otherwise only the
         # updater's 6-hourly timer does. Hidden when this device has opted
         # out of updating, where it would promise something that cannot
@@ -219,9 +236,7 @@ class PanelTray:
             return
         for acct in c.snapshot.agy:
             acct.active = acct.email == email
-        c.refreshing = False
-        if self.popover is not None and self.popover.get_visible():
-            self.popover.refresh_layout()
+        self._repaint_after_flip()
 
     def _flip_active_optimistically(self, number):
         """The ACTIVE chip, icon, title and menu move now; the refetch
@@ -233,14 +248,14 @@ class PanelTray:
             return
         for acct in c.snapshot.accounts:
             acct.active = acct.number == number
-        c.refreshing = False
-        account = c.snapshot.active_account
-        self.set_icon(model.pill_states(account) if account else [],
-                      bool(c.update_pending))
-        self.set_title(model.title_line(account))
-        self.rebuild_menu()
-        if self.popover is not None and self.popover.get_visible():
-            self.popover.refresh_layout()
+        self._repaint_after_flip()
+
+    def _repaint_after_flip(self):
+        """Through the controller, which knows whose usage the icon shows:
+        painting Claude here put its figures on an icon that follows OpenAI
+        or Gemini."""
+        self.controller.refreshing = False
+        self.controller._paint()
 
     def _on_update(self):
         """Apply the waiting release. Detached on purpose: the updater

@@ -138,18 +138,6 @@ class TestLeaveWaitsForTheLock(unittest.TestCase):
         self.assertGreaterEqual(calls["n"], 3)
 
 
-class TestMacHostnameIsTheStableOne(unittest.TestCase):
-    def test_darwin_prefers_scutil_localhostname(self):
-        with mock.patch.object(presence_runner.sys, "platform", "darwin"), \
-             mock.patch.object(presence_runner.subprocess, "check_output",
-                               return_value="Ducs-MacBook-Pro\n") as fake, \
-             mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("SMARTBAR_PRESENCE_LABEL", None)
-            label = presence_runner.device_label()
-        fake.assert_called_once()
-        self.assertIn("ducs-macbook-pro", label)
-
-
 class TestStateTempFilesNeverLeak(unittest.TestCase):
     def test_failed_replace_unlinks_the_temp(self):
         tmp = tempfile.mkdtemp()

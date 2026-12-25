@@ -31,21 +31,6 @@ rather than flattened by this migration:
     titles ("⚪ ?" on repeated failure, macos_title otherwise) to show
     without a third parameter the shared contract does not offer.
 
-One piece is DELIBERATELY NOT migrated onto the controller, reported as a
-blocker rather than silently flattened: the switch flow. TrayController.
-on_switch's failure path (_set_action_error) only sets a field and,
-optionally, refreshes an open panel — it does not notify or rebuild the
-menu, because Linux/Windows surface a switch failure through the popover
-alone. This front-end has no popover; the menu IS the whole UI, and its
-"✕ Switch failed: …" row (see _rebuild_menu) plus a notification are the
-ONLY way a failure is ever visible here. Routing through
-TrayController.on_switch/_set_action_error as-is would make a failed
-switch here silently invisible — no notification, no menu update — a real
-behavior regression, not a refactor. _make_switch/_apply_switch_error
-therefore stay host-owned, using TrayController._start_fetch() (documented
-safe to call from any thread) for the one piece that genuinely is shared:
-the post-attempt refetch.
-
 Three rules this file did not used to follow, each already settled in the
 Linux and Windows front-ends and each learned the same way:
 
@@ -75,8 +60,7 @@ import threading
 import rumps
 
 from smartbar import __version__, presence_client
-from smartbar.core import cswap, model, paths, portable, presence
-from smartbar.core.alerts import Alert
+from smartbar.core import login_watch, model, paths, portable, presence
 from smartbar.core.tray_controller import TrayController
 
 CACHE_DIR = paths.cache_dir()
@@ -106,11 +90,6 @@ class SmartBarApp(rumps.App):
     def __init__(self):
         super().__init__("⚪ …", quit_button=None)
         self.controller = TrayController(self)
-        # Sticky until the next switch attempt; menu-only surfacing (this
-        # front-end has no popover) — see module docstring for why this
-        # stays host-owned rather than moving to the controller's own
-        # action_error/on_switch.
-        self.switch_error = ""
         self._ui_queue = queue.Queue()
         # 60s harvests cswap's poll plans as they come due; no extra API
         # traffic (the store paces the network).
@@ -128,6 +107,10 @@ class SmartBarApp(rumps.App):
             self.presence_timer = rumps.Timer(self._presence_tick,
                                               int(presence.interval()))
             self.presence_timer.start()
+        self.login_timer = rumps.Timer(
+            lambda _sender: self.controller.check_login(),
+            login_watch.WATCH_SECONDS)
+        self.login_timer.start()
         self._tick(None)
 
     # ------------------------------------------------ TrayHost: thread -> UI
@@ -231,8 +214,10 @@ class SmartBarApp(rumps.App):
         c = self.controller
         self.menu.clear()
         items = []
-        if self.switch_error:
-            items.append(rumps.MenuItem(f"✕ {self.switch_error}"))
+        # No popover here: the menu is the only place these can be read.
+        lines = [f"✕ {text}" for text in (c.action_error, c.capture_error) if text]
+        if lines:
+            items += [rumps.MenuItem(line) for line in lines]
             items.append(None)  # separator
         if c.snapshot is None:
             # Mirror Linux/Windows: a fetch that is failing with no snapshot
@@ -276,7 +261,13 @@ class SmartBarApp(rumps.App):
         label, clickable = c._check_row()
         items.append(rumps.MenuItem(
             label, callback=self._on_check_update if clickable else None))
-        items.append(rumps.MenuItem("⟳ Refresh now", callback=self._tick))
+        if c.engine_notice:
+            items.append(rumps.MenuItem(
+                "Updating claude-swap…" if c.engine_updating else c.engine_notice,
+                callback=None if c.engine_updating
+                else lambda _sender: c.update_engine()))
+        items.append(rumps.MenuItem("⟳ Refresh now",
+                                    callback=lambda _sender: c.refresh_now()))
         items.append(rumps.MenuItem("⚙ Open cswap TUI", callback=self._open_tui))
         items.append(rumps.MenuItem("⏻ Quit", callback=self._on_quit))
         self.menu = items
@@ -310,34 +301,16 @@ class SmartBarApp(rumps.App):
 
     def _make_switch(self, number):
         def callback(_sender):
-            self.switch_error = ""
-            self._rebuild_menu()
-
-            def run():
-                try:
-                    cswap.switch(number)
-                except cswap.CswapError as exc:
-                    log.warning("switch to #%s failed: %s", number, exc)
-                    self.call_on_ui_thread(self._apply_switch_error, str(exc))
-                # Safe from any thread — see TrayController._start_fetch's
-                # own docstring. Runs whether the switch above succeeded or
-                # not: the truth of a failed switch is the very refetch
-                # that confirms nothing actually moved.
-                self.controller._start_fetch()
-            threading.Thread(target=run, daemon=True).start()
+            self.controller.on_switch(number, self._flip_active)
         return callback
 
-    def _apply_switch_error(self, message):
-        """Worker -> main: the switch failed. Sticky until _make_switch's
-        callback clears it on the next attempt, exactly like the Swift
-        store's switchError (its declaration, its switchTo switchBlocked-
-        guard assignment, and its switchTo async-failure assignment) --
-        not on a timer, and not on the next periodic _tick, so it survives long
-        enough to actually be read.
-        """
-        self.switch_error = f"Switch failed: {message}"
-        self.notify(Alert(title="AI smartbar", body=self.switch_error))
-        self._rebuild_menu()
+    def _flip_active(self, number):
+        snap = self.controller.snapshot
+        if snap is None:
+            return
+        for acct in snap.accounts:
+            acct.active = acct.number == number
+        self.controller._paint()
 
     def _on_quit(self, _sender):
         """Deliberate quit: stop being counted before going away."""

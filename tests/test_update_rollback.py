@@ -58,7 +58,11 @@ class BundleHome(Env):
         self.addCleanup(patcher.stop)
 
     def plant(self, marker):
-        os.makedirs(os.path.join(self.bundle, "Contents"), exist_ok=True)
+        binary = os.path.join(self.bundle, "Contents", "MacOS", "AISmartbar")
+        os.makedirs(os.path.dirname(binary), exist_ok=True)
+        with open(binary, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\n")
+        os.chmod(binary, 0o755)
         with open(os.path.join(self.bundle, "Contents", "marker"), "w",
                   encoding="utf-8") as handle:
             handle.write(marker)
@@ -86,8 +90,8 @@ class TestBundleBackupAndRestore(BundleHome):
     def test_a_failed_restore_reports_it_and_leaves_no_bundle_at_all(self):
         """The hazard that makes the bool return necessary.
 
-        restore_bundle() deletes APP_BUNDLE before it moves the backup into
-        place, so a move that fails leaves the device with nothing. It used to
+        restore_bundle() takes APP_BUNDLE away before it moves the backup
+        into place, so a move that fails leaves the device with nothing. It used to
         return None either way, and the caller kickstarted the LaunchAgent
         regardless — respawning a job whose program had just been deleted.
         """
@@ -98,11 +102,109 @@ class TestBundleBackupAndRestore(BundleHome):
             self.assertFalse(update_runner.restore_bundle())
         self.assertFalse(os.path.isdir(self.bundle))
 
+    def test_a_bad_bundle_that_cannot_be_deleted_is_not_restored_into(self):
+        # The move used to land INSIDE a folder that rmtree had to leave
+        # behind, and still counted as a success.
+        self.plant("known-good")
+        self.assertTrue(update_runner.backup_bundle())
+        self.plant("bad-release")
+        with mock.patch.object(update_runner.shutil, "rmtree"):
+            self.assertTrue(update_runner.restore_bundle())
+        self.assertEqual(self.marker(), "known-good")
+
+    def test_a_second_rollback_works_while_the_first_one_is_stuck(self):
+        for _ in range(2):
+            self.plant("known-good")
+            self.assertTrue(update_runner.backup_bundle())
+            self.plant("bad-release")
+            with mock.patch.object(update_runner.shutil, "rmtree"):
+                self.assertTrue(update_runner.restore_bundle())
+            self.assertEqual(self.marker(), "known-good")
+
+    @unittest.skipIf(sys.platform == "win32", "no executable bit there")
+    def test_a_restored_bundle_without_its_binary_is_not_a_success(self):
+        self.plant("known-good")
+        self.assertTrue(update_runner.backup_bundle())
+        os.unlink(os.path.join(self.backup, "Contents", "MacOS", "AISmartbar"))
+        self.assertFalse(update_runner.restore_bundle())
+
+
+class FakeLaunchd:
+    """agent_status/agent_loaded/bootstrap over a scripted list of answers."""
+
+    def __init__(self, statuses, loaded=True, bootstrap_works=False):
+        self.statuses, self.loaded = list(statuses), loaded
+        self.bootstrap_works, self.bootstraps, self.slept = bootstrap_works, 0, []
+
+    def status(self, label):
+        if not self.loaded:
+            return None, None
+        return (self.statuses.pop(0) if len(self.statuses) > 1
+                else self.statuses[0])
+
+    def bootstrap(self, label):
+        self.bootstraps += 1
+        self.loaded = self.bootstrap_works
+
+    def app_down(self, **kwargs):
+        with mock.patch.multiple(
+                update_runner, agent_status=self.status,
+                agent_loaded=lambda label: self.loaded,
+                bootstrap=self.bootstrap), \
+             mock.patch.object(update_runner.time, "sleep", self.slept.append):
+            return update_runner.app_down(**kwargs)
+
+
+class TestAnUpdateThatLeavesTheAppStoppedIsAFailure(Env):
+    def test_an_app_that_stays_up_is_healthy(self):
+        launchd = FakeLaunchd([(41, 0)])
+        self.assertEqual(launchd.app_down(), "")
+        self.assertIn(update_runner.SETTLE, launchd.slept)
+
+    def test_an_app_that_crashes_seconds_after_launch_is_down(self):
+        self.assertIn("exited", FakeLaunchd([(41, 0), (None, 11)]).app_down())
+
+    def test_an_agent_that_will_not_load_is_down_after_one_attempt(self):
+        launchd = FakeLaunchd([(41, 0)], loaded=False)
+        self.assertIn("not loaded", launchd.app_down())
+        self.assertEqual(launchd.bootstraps, 1)
+
+    def test_an_agent_that_was_not_loaded_before_either_is_no_failure(self):
+        launchd = FakeLaunchd([(41, 0)], loaded=False)
+        self.assertEqual(launchd.app_down(was_loaded=False), "")
+        self.assertEqual(launchd.bootstraps, 0)
+
+    def test_a_crash_still_counts_when_it_was_not_loaded_before(self):
+        launchd = FakeLaunchd([(41, 0), (None, 11)])
+        self.assertIn("exited", launchd.app_down(was_loaded=False))
+
+    def test_an_agent_the_bootstrap_brings_back_is_healthy(self):
+        launchd = FakeLaunchd([(41, 0)], loaded=False, bootstrap_works=True)
+        self.assertEqual(launchd.app_down(), "")
+
+    def test_a_loaded_job_without_pid_or_failure_is_tolerated(self):
+        launchd = FakeLaunchd([(None, 0)])
+        self.assertEqual(launchd.app_down(), "")
+        self.assertEqual(launchd.bootstraps, 0)
+
+
+@unittest.skipIf(sys.platform == "win32", "launchctl and getuid are POSIX")
+class TestAskingLaunchdWhetherAJobIsLoaded(Env):
+    def loaded(self, **run):
+        with mock.patch.object(update_runner.subprocess, "run", **run):
+            return update_runner.agent_loaded("com.example.app")
+
+    def test_only_an_answer_from_launchd_counts_as_not_loaded(self):
+        self.assertTrue(self.loaded(return_value=mock.Mock(returncode=0)))
+        self.assertFalse(self.loaded(return_value=mock.Mock(returncode=113)))
+        self.assertTrue(self.loaded(
+            side_effect=subprocess.TimeoutExpired("launchctl", 10)))
+
 
 class TestRollbackOnlyRestartsWhatIsThere(Env):
     """run_once()'s failure arm, with git and the installers stubbed out."""
 
-    def drive(self, *, restored):
+    def drive(self, *, restored, down=""):
         """Run one failing update whose targets include the Swift bundle."""
         plan = update.UpdatePlan(action=update.UPDATE, target_ref="v9.9.9",
                                  target_version="9.9.9", reason="test")
@@ -141,9 +243,11 @@ class TestRollbackOnlyRestartsWhatIsThere(Env):
             mock.patch.object(update_runner, "run_installer",
                               return_value="build failed"),
             mock.patch.object(update_runner, "backup_bundle", return_value=True),
+            mock.patch.object(update_runner, "agent_loaded", return_value=True),
             mock.patch.object(update_runner, "restore_bundle",
                               return_value=restored),
             mock.patch.object(update_runner, "kickstart"),
+            mock.patch.object(update_runner, "app_down", return_value=down),
             mock.patch.object(update_runner, "notify"),
         ]
         for patcher in patches:
@@ -159,6 +263,10 @@ class TestRollbackOnlyRestartsWhatIsThere(Env):
         # One ping before the install attempt, one for the failure.
         self.assertEqual(notify.call_count, 2)
         self.assertIn("failed", notify.call_args_list[-1].args[0])
+
+    def test_a_restored_app_that_does_not_run_is_said_so(self):
+        _, _, notify = self.drive(restored=True, down="app agent is not loaded")
+        self.assertIn("app not running", notify.call_args_list[-1].args[1])
 
     def test_a_bundle_that_could_not_be_restored_is_never_restarted(self):
         """The defect: kickstarting an agent whose program was just deleted.
@@ -214,6 +322,7 @@ class TestCheckoutFailureAnnouncesToo(Env):
             mock.patch.object(update_runner, "present_installers",
                               return_value={"macos_swift": True}),
             mock.patch.object(update_runner, "backup_bundle", return_value=True),
+            mock.patch.object(update_runner, "agent_loaded", return_value=True),
             mock.patch.object(update_runner, "notify"),
         ]
         for patcher in patches:
@@ -251,6 +360,17 @@ class TestKickstartNeverEscapes(Env):
                                side_effect=OSError("no such file")) as run:
             update_runner.kickstart("com.example.app")
         run.assert_called_once()
+
+    def test_a_job_launchd_does_not_have_is_loaded_instead(self):
+        # `launchctl kickstart` cannot start one, so a rollback left the
+        # restored app down.
+        with mock.patch.object(update_runner.subprocess, "run",
+                               return_value=mock.Mock(returncode=113)) as run:
+            update_runner.kickstart("com.example.app")
+        self.assertEqual([call.args[0][1] for call in run.call_args_list],
+                         ["kickstart", "bootstrap"])
+        self.assertTrue(run.call_args.args[0][-1].endswith(
+            "com.example.app.plist"))
 
 
 class TestNotifiersSurviveAHang(Env):
@@ -519,13 +639,83 @@ class TestReleaseNotesFetch(Env):
         self.assertTrue(notes.endswith("…"))
 
 
+class TestTheAgentStateBeforeTheUpdateDecides(Env):
+    """run_once() with an app agent that is not loaded after the update."""
+
+    def drive(self, *, loaded_before):
+        plan = update.UpdatePlan(action=update.UPDATE, target_ref="v9.9.9",
+                                 target_version="9.9.9", reason="test")
+        repo = mock.Mock(head="a" * 40, branch="main", version="9.9.8",
+                         dirty=False)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        state = {"loaded": loaded_before}
+
+        def install(key, **_):
+            state["loaded"] = False     # unloaded, and the load did not take
+            return ""
+
+        patches = [
+            mock.patch.object(update_runner, "CACHE_DIR", tmp.name),
+            mock.patch.object(update_runner.logging, "basicConfig"),
+            mock.patch.object(update_runner, "load_state", return_value={}),
+            mock.patch.object(update_runner, "save_state"),
+            mock.patch.object(update_runner.portable, "lock",
+                              return_value=mock.Mock()),
+            mock.patch.object(update_runner.update_git, "fetch"),
+            mock.patch.object(update_runner.update_git, "repo_state",
+                              return_value=repo),
+            mock.patch.object(update_runner.update_git, "checkout",
+                              return_value=("", "")),
+            mock.patch.object(update_runner.update_git, "restore"),
+            mock.patch.object(update_runner.update_git, "version_in_checkout",
+                              return_value="9.9.9"),
+            mock.patch.object(update_runner, "_plan", return_value=plan),
+            mock.patch.object(update_runner, "present_installers",
+                              return_value={"macos_swift": True}),
+            mock.patch.object(update_runner, "run_installer",
+                              side_effect=install),
+            mock.patch.object(update_runner, "backup_bundle", return_value=True),
+            mock.patch.object(update_runner, "restore_bundle", return_value=True),
+            mock.patch.object(update_runner, "drop_backup"),
+            mock.patch.object(update_runner, "kickstart"),
+            mock.patch.object(update_runner, "bootstrap"),
+            mock.patch.object(update_runner, "agent_status",
+                              return_value=(None, None)),
+            mock.patch.object(update_runner, "agent_loaded",
+                              side_effect=lambda label: state["loaded"]),
+            # verify()'s launcher and binary checks are not the subject here.
+            mock.patch.object(update_runner.subprocess, "run",
+                              return_value=mock.Mock(returncode=0)),
+            mock.patch.object(update_runner.os, "access", return_value=True),
+            mock.patch.object(update_runner.time, "sleep"),
+            mock.patch.object(update_runner, "_release_notes", return_value=""),
+            mock.patch.object(update_runner, "notify"),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return update_runner.run_once()
+
+    def test_an_agent_loaded_before_the_update_must_be_loaded_after_it(self):
+        self.assertEqual(self.drive(loaded_before=True), 1)
+        update_runner.update_git.restore.assert_called_once()
+        update_runner.restore_bundle.assert_called_once()
+
+    def test_an_agent_switched_off_before_the_update_rolls_nothing_back(self):
+        self.assertEqual(self.drive(loaded_before=False), 0)
+        update_runner.update_git.restore.assert_not_called()
+        update_runner.restore_bundle.assert_not_called()
+        update_runner.bootstrap.assert_not_called()
+
+
 class TestTheAppliedNotificationIncludesReleaseNotes(Env):
     """run_once()'s success arm: _release_notes()'s result must reach the
     notification body, called with the previous HEAD run_once already
     captured for rollback -- not re-derived -- and the new one it landed on.
     """
 
-    def drive(self, *, notes):
+    def drive(self, *, notes, present=None, install=""):
         plan = update.UpdatePlan(action=update.UPDATE, target_ref="v1.2.3",
                                  target_version="1.2.3", reason="test")
         old_repo = mock.Mock(head="a" * 40, branch="main", version="1.2.2",
@@ -552,8 +742,13 @@ class TestTheAppliedNotificationIncludesReleaseNotes(Env):
                               return_value="1.2.3"),
             mock.patch.object(update_runner, "_plan", return_value=plan),
             mock.patch.object(update_runner, "present_installers",
-                              return_value={}),
-            mock.patch.object(update_runner, "run_installer", return_value=""),
+                              return_value=present or {}),
+            mock.patch.object(update_runner, "backup_bundle", return_value=True),
+            mock.patch.object(update_runner, "agent_loaded", return_value=True),
+            mock.patch.object(update_runner.update_git, "restore"),
+            mock.patch.object(
+                update_runner, "run_installer",
+                side_effect=lambda key, **_: install if key != "macos_swift" else ""),
             mock.patch.object(update_runner, "verify", return_value=""),
             mock.patch.object(update_runner, "drop_backup"),
             mock.patch.object(update_runner, "_release_notes",
@@ -566,6 +761,32 @@ class TestTheAppliedNotificationIncludesReleaseNotes(Env):
         code = update_runner.run_once()
         return code, update_runner.notify, update_runner._release_notes
 
+    def test_a_linux_device_that_opted_out_stays_that_way(self):
+        for timer in (True, False):
+            with self.subTest(timer), \
+                    mock.patch.object(update_runner.sys, "platform", "linux"), \
+                    mock.patch.object(update_runner, "linux_timer",
+                                      return_value=timer):
+                self.drive(notes="", present={"linux": True})
+                for call in update_runner.run_installer.call_args_list:
+                    self.assertEqual(call.kwargs["no_auto_update"], not timer)
+                self.assertTrue(update_runner.run_installer.called)
+
+    def test_the_timer_and_the_cron_line_both_count(self):
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.dict(os.environ, {"HOME": home}), \
+                mock.patch.object(update_runner.subprocess, "run") as run:
+            for line, answer in (("", False), ("5 * * * * ai-smartbar --update",
+                                               True)):
+                run.return_value.stdout = line
+                self.assertEqual(update_runner.linux_timer(), answer)
+            run.side_effect = OSError("no crontab here")
+            self.assertFalse(update_runner.linux_timer())
+            unit = os.path.join(home, ".config/systemd/user")
+            os.makedirs(unit)
+            open(os.path.join(unit, "ai-smartbar-update.timer"), "w").close()
+            self.assertTrue(update_runner.linux_timer())
+
     def test_notes_are_appended_to_the_success_notification(self):
         code, notify, release_notes = self.drive(notes="Fixed the thing.")
         self.assertEqual(code, 0)
@@ -574,6 +795,20 @@ class TestTheAppliedNotificationIncludesReleaseNotes(Env):
         self.assertIn("Fixed the thing.", body)
         release_notes.assert_called_once_with(mock.ANY, mock.ANY,
                                               "a" * 40, "b" * 40)
+
+    def test_a_failed_side_agent_keeps_the_app_update_and_is_named(self):
+        # claude installed through nvm makes the warm-up installer fail under
+        # launchd; that rolled every app update back, for ever.
+        for agent in ("warmup", "update_agent"):
+            with self.subTest(agent=agent):
+                code, notify, _ = self.drive(
+                    notes="", present={"macos_swift": True, agent: True},
+                    install="install/x.sh exited 1: no claude")
+                self.assertEqual(code, 0)
+                update_runner.update_git.restore.assert_not_called()
+                update_runner.verify.assert_called_once()
+                self.assertIn("install/x.sh exited 1",
+                              notify.call_args_list[-1].args[1])
 
     def test_no_notes_leaves_the_original_body_unchanged(self):
         code, notify, _ = self.drive(notes="")

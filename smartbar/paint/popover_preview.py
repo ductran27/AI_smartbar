@@ -19,7 +19,8 @@ DEFAULT_PATH = os.path.join(CACHE_DIR, "popover-preview.png")
 
 
 def demo_snapshot():
-    """One of every card state: spent, active, near-limit, dead credential.
+    """One of every card state: spent, active, near-limit, dead credential,
+    and a failed read with the last bars.
 
     The active card also carries a device count, since "(2)" next to an
     address is only reviewable if the preview actually draws one.
@@ -56,6 +57,11 @@ def demo_snapshot():
                       metrics=rows(3.0, 93.0, 89.0)),
         model.Account(number=4, email="an.old.account@gmail.com", ok=False,
                       status="relogin_required", metrics=[]),
+        model.Account(number=5, email="team@mail.example", ok=False,
+                      status="unavailable", usage_error="http-429",
+                      retry_at=resets_in(minutes=9),
+                      last_good=rows(62.0, 35.0, 48.0),
+                      last_good_at=resets_in(minutes=-72)),
     ], fetched_at="")
     # A ChatGPT login + a remembered one, so the provider tab row and the
     # read-only OpenAI card states are reviewable without a Codex install.
@@ -67,7 +73,11 @@ def demo_snapshot():
                           model.Metric(key="7d", label="7d", short="7d",
                                        pct=25.0, countdown="3d 2h")]),
         model.Account(number=2, email="former@openai.example", ok=False,
-                      provider="openai", status="signed_out", metrics=[]),
+                      provider="openai", status="signed_out",
+                      fetched_at=resets_in(hours=-3),
+                      metrics=[model.Metric(key="7d", label="7d", short="7d",
+                                            pct=41.0,
+                                            resets_at=resets_in(days=2))]),
     ]
     snapshot.openai_forecast = {
         "text": "Tibo reset: 11% in 24h, 20% in 48h",

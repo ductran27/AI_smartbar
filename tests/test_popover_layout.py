@@ -10,7 +10,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
-from smartbar.core import model, popover_layout as layout
+from smartbar.core import cswap, model, popover_layout as layout
 from smartbar.core import popover_theme as t
 
 NOW = datetime(2026, 7, 24, 18, 0, tzinfo=timezone.utc)
@@ -559,6 +559,297 @@ class TestDataless(unittest.TestCase):
         self.assertEqual(label.max_lines, 1)
 
 
+def failed(status="unavailable", active=False, **kw):
+    """An account whose newest read failed, with the reading before it."""
+    found = account(active=active, metrics=[], ok=False, status=status)
+    found.last_good = [metric(pct=62.0, resets_at="2026-07-24T20:00:00Z"),
+                       metric("7d", 35.0)]
+    found.last_good_at = "2026-07-24T17:48:00Z"
+    for name, value in kw.items():
+        setattr(found, name, value)
+    return found
+
+
+class TestOldReading(unittest.TestCase):
+    def test_the_last_bars_are_drawn_dimmed_with_their_age(self):
+        built = layout.build(snap(failed(usage_error="http-429")), now=NOW)
+        self.assertIn("Rate limited. Read 12m ago", labels(built))
+        self.assertIn("62%", labels(built))
+        fills = [b.fill for b in bars(built) if b.fill != t.DARK.bar_track]
+        self.assertEqual([fill[3] for fill in fills],
+                         [layout.OLD_BAR_ALPHA] * 2)
+        fresh = layout.build(snap(account()), now=NOW)
+        self.assertEqual([b.fill[3] for b in bars(fresh)
+                          if b.fill != t.DARK.bar_track], [1.0])
+
+    def test_an_old_bar_has_no_pace_caret(self):
+        old = layout.build(snap(failed()), now=NOW)
+        self.assertFalse([b for b in boxes(old) if b.fill == t.DARK.pace])
+
+    def test_the_card_makes_room_for_text_and_bars(self):
+        card = failed()
+        built = layout.build(snap(card), now=NOW)
+        frame = next(b for b in boxes(built) if b.fill == t.DARK.card_bg)
+        self.assertAlmostEqual(frame.h, layout.card_height(card, now=NOW))
+        self.assertAlmostEqual(
+            frame.y + frame.h - t.CARD_PAD_V, bars(built)[-1].y + t.BAR_H)
+
+
+class TestAnothersLogin(unittest.TestCase):
+    def test_the_active_card_offers_to_restore_its_own_login(self):
+        built = layout.build(
+            snap(failed("foreign_credential", active=True)), now=NOW)
+        self.assertIn("Restore login", labels(built))
+        self.assertNotIn("ACTIVE", labels(built))
+        switch = next(h for h in built.hits if h.name == "switch:1")
+        self.assertTrue(switch.enabled)
+        self.assertEqual(switch.tooltip,
+                         "Claude Code returns to a@example.com")
+
+    def test_a_shared_login_is_said_above_the_bars(self):
+        shared = account()
+        shared.warning = "Same login as b@example.com. Sign in again"
+        built = layout.build(snap(shared), now=NOW)
+        self.assertIn(shared.warning, labels(built))
+        self.assertIn("40%", labels(built))
+        self.assertGreater(layout.card_height(shared),
+                           layout.card_height(account()))
+
+
+class TestCaptureAndEngine(unittest.TestCase):
+    def test_a_login_that_was_not_stored_says_why_on_its_card(self):
+        dead = account(active=True, metrics=[], ok=False,
+                       status="relogin_required")
+        built = layout.build(snap(dead), capture_error="no answer", now=NOW)
+        self.assertIn("Login not saved: no answer", labels(built))
+        self.assertFalse([x for x in labels(built) if "Re-login" in x])
+
+    def test_without_a_card_it_stands_above_the_others(self):
+        built = layout.build(snap(account()), capture_error="no answer",
+                             now=NOW)
+        self.assertIn("Login not saved: no answer", labels(built))
+
+    def test_signed_out_is_not_a_failed_save(self):
+        from smartbar.core.login_watch import Login
+        from smartbar.core.recapture import RecapturePolicy
+        for cards, shown in (((), layout.NO_ACCOUNTS),
+                             ((account(),), "No Claude login is active")):
+            reason = RecapturePolicy.idle_reason(snap(*cards), Login())
+            built = layout.build(snap(*cards), capture_error=reason, now=NOW)
+            self.assertIn(shown, labels(built))
+        with mock.patch.dict("os.environ", {"SMARTBAR_AUTO_ADD": "off"}):
+            reason = RecapturePolicy.idle_reason(snap(account()))
+            built = layout.build(snap(account()), capture_error=reason,
+                                 now=NOW)
+        self.assertIn("This login is not added. Run: cswap add",
+                      labels(built))
+
+    def test_a_first_login_that_was_not_stored_opens_the_claude_tab(self):
+        from smartbar.core.login_watch import Login
+        from smartbar.core.recapture import RecapturePolicy
+        s = snap()
+        s.openai = [openai_account()]
+        notice = "Update claude-swap 0.22.0 to 1.8.0"
+
+        def tabs(**kw):
+            built = layout.build(s, now=NOW, engine_notice=notice, **kw)
+            return ([h.name for h in built.hits if h.name.startswith("tab:")],
+                    labels(built))
+        names, found = tabs(capture_error="no answer")
+        self.assertEqual(names, ["tab:claude", "tab:openai"])
+        self.assertIn("Login not saved: no answer", found)
+        self.assertIn(notice, found)
+        # Nothing to save, or told not to: ChatGPT users see no Claude tab.
+        signed_out = RecapturePolicy.idle_reason(s, Login())
+        self.assertEqual(tabs(capture_error=signed_out)[0], [])
+        self.assertEqual(tabs()[0], [])
+        with mock.patch.dict(os.environ, {"SMARTBAR_AUTO_ADD": "off"}):
+            idle = RecapturePolicy.idle_reason(s)
+            self.assertEqual(tabs(capture_error=idle)[0], [])
+
+    def test_an_unregistered_login_promises_nothing(self):
+        built = layout.build(snap(account()), now=NOW)
+        self.assertIn("Current login isn't registered", labels(built))
+
+    def test_the_engine_line_has_an_update_button(self):
+        notice = "Update claude-swap 0.22.0 to 1.8.0"
+        built = layout.build(snap(account(active=True)), engine_notice=notice,
+                             now=NOW)
+        self.assertIn(notice, labels(built))
+        self.assertTrue(next(h for h in built.hits
+                             if h.name == "engine:update").enabled)
+        busy = layout.build(snap(account(active=True)), engine_notice=notice,
+                            engine_updating=True, now=NOW)
+        self.assertIn("Updating…", labels(busy))
+        self.assertFalse(next(h for h in busy.hits
+                              if h.name == "engine:update").enabled)
+        without = layout.build(snap(account(active=True)), now=NOW)
+        self.assertFalse([h for h in without.hits
+                          if h.name == "engine:update"])
+
+
+class TestClaudeTabBeforeItsAccounts(unittest.TestCase):
+    """Another provider's accounts arrive first, or claude-swap is broken:
+    Claude keeps its tab, with the reason on it."""
+
+    def others(self):
+        found = snap()
+        found.openai = [openai_account()]
+        return found
+
+    def test_a_failed_first_read_keeps_the_tab_and_its_error(self):
+        built = layout.build(self.others(), error="cswap timed out", now=NOW)
+        self.assertIn("tab:claude", [h.name for h in built.hits])
+        self.assertIn("cswap timed out", labels(built))
+
+    def test_so_does_a_first_read_that_is_still_running(self):
+        built = layout.build(self.others(), loading=True, now=NOW)
+        self.assertIn("tab:claude", [h.name for h in built.hits])
+
+    def test_a_machine_without_claude_swap_gets_no_claude_tab(self):
+        with mock.patch.object(cswap.os.path, "exists", return_value=False), \
+             mock.patch("shutil.which", return_value=None), \
+             mock.patch.dict(os.environ, {"SMARTBAR_CSWAP": ""}):
+            with self.assertRaises(cswap.CswapError) as raised:
+                cswap._binary()
+        built = layout.build(self.others(), error=str(raised.exception),
+                             now=NOW)
+        self.assertNotIn("tab:claude", [h.name for h in built.hits])
+
+
+class TestSignedOutCard(unittest.TestCase):
+    def built(self, **fields):
+        old = openai_account(number=2, email="old@x.com", active=False,
+                             ok=False, status="signed_out", **fields)
+        old.fetched_at = (NOW - timedelta(hours=3, minutes=5)).isoformat()
+        s = snap(account())
+        s.openai = [openai_account(), old]
+        built = layout.build(s, provider="openai", now=NOW)
+        cards = [h for h in built.hits if h.name.startswith("card:")
+                 and not h.tooltip]
+        self.assertLessEqual(cards[-1].y + cards[-1].h, built.height)
+        return labels(built)
+
+    def test_with_bars_it_says_so_and_how_old_they_are(self):
+        found = self.built()
+        self.assertEqual(found.count("Signed out"), 1)
+        self.assertEqual(found.count("Read 3h 5m ago"), 1)
+        self.assertEqual(found.count("40%"), 2, "its bars stay")
+
+    def test_without_bars_the_line_does_not_repeat_the_chip(self):
+        found = self.built(metrics=[])
+        self.assertEqual([x for x in found if "igned out" in x],
+                         ["Signed out"])
+        self.assertIn("No usage left to show", found)
+        self.assertFalse([x for x in found if x.startswith("Read")])
+
+    def test_a_second_signed_in_login_is_not_signed_out(self):
+        other = openai_account(number=2, email="other@x.com", active=False)
+        s = snap(account())
+        s.openai = [openai_account(), other]
+        found = labels(layout.build(s, provider="openai", now=NOW))
+        self.assertNotIn("Signed out", found)
+        self.assertEqual(found.count("ACTIVE"), 1)
+        self.assertFalse([x for x in found if x.startswith("Read")])
+
+    def test_only_a_signed_out_chatgpt_card_can_be_removed(self):
+        for status, removable in (("ok", False), ("signed_out", True)):
+            s = snap(account())
+            s.openai = [openai_account(), openai_account(
+                number=2, email="b@x.com", active=False, status=status)]
+            for kw in (dict(hover="card:openai:b@x.com"),
+                       dict(confirm="openai:b@x.com")):
+                built = layout.build(s, provider="openai", now=NOW, **kw)
+                self.assertEqual(any("remove:" in h.name for h in built.hits),
+                                 removable, (status, kw))
+
+    def test_a_stored_login_keeps_its_button(self):
+        gemini = openai_account(email="g@x.com", active=False, ok=False,
+                                status="signed_out")
+        gemini.provider, gemini.switchable = "agy", True
+        s = snap(account())
+        s.agy = [gemini]
+        found = labels(layout.build(s, provider="agy", now=NOW))
+        self.assertIn("Make Active", found)
+        self.assertNotIn("Signed out", found)
+
+
+class TestSavedResets(unittest.TestCase):
+    def test_a_black_line_under_the_bars_says_where_to_use_it(self):
+        for provider, tip in (("openai", "Use it in Codex: /usage"),
+                              ("agy", "Use it in agy: /usage")):
+            acct = openai_account()
+            acct.provider = provider
+            plain = layout.card_height(acct, now=NOW)
+            s = snap(account())
+            setattr(s, provider, [acct])
+            acct.saved_resets = 1
+            acct.saved_resets_until = (NOW + timedelta(days=2)).isoformat()
+            text = model.saved_resets_text(acct, NOW)
+            built = layout.build(s, provider=provider, now=NOW)
+            line = next(x for x in built.shapes
+                        if isinstance(x, t.Label) and x.text == text)
+            self.assertEqual(line.color, t.scheme_for("dark").text)
+            hit = built.hit(line.x + 5, line.y)
+            self.assertEqual(hit.tooltip, tip)
+            self.assertTrue(hit.name.startswith("card:"), "not a button")
+            card = next(h for h in built.hits if h.name == hit.name)
+            self.assertLess(line.y, card.y + card.h - t.CARD_PAD_V)
+            self.assertGreater(layout.card_height(acct, now=NOW), plain)
+
+    def test_without_one_the_card_does_not_change(self):
+        acct = openai_account()
+        before = layout.card_height(acct, now=NOW)
+        acct.saved_resets = 0
+        self.assertEqual(layout.card_height(acct, now=NOW), before)
+
+
+class TestActionRunning(unittest.TestCase):
+    """While a switch or a removal runs, a second one cannot be started."""
+
+    def enabled(self, *cards, **kw):
+        built = layout.build(snap(*cards), now=NOW, **kw)
+        return {h.name: h.enabled for h in built.hits
+                if h.name.startswith(("switch:", "remove:", "confirm-"))}
+
+    def test_make_active_and_remove_wait(self):
+        for running in (False, True):
+            self.assertEqual(
+                self.enabled(account(), hover="card:claude:1", action_running=running),
+                {"switch:1": not running, "remove:claude:1": not running})
+            self.assertEqual(
+                self.enabled(account(), confirm="claude:1", action_running=running),
+                {"confirm-remove:claude:1": not running})
+            self.assertEqual(
+                self.enabled(failed("foreign_credential", active=True),
+                             action_running=running), {"switch:1": not running})
+
+
+class TestOpenAIHeader(unittest.TestCase):
+    def test_the_openai_tab_shows_its_own_time_and_stale_mark(self):
+        both = snap(account(active=True))
+        both.openai = [openai_account(), openai_account(2, "b@x.com", False)]
+        both.openai[0].fetched_at = "2026-07-24T17:30:00Z"
+        both.openai[1].fetched_at = "2026-07-24T17:45:00Z"
+        kw = dict(provider="openai", now=NOW,
+                  fetched_at="2026-07-24T17:15:00Z", stale=True)
+        built = layout.build(both, **kw)
+        self.assertEqual([x for x in labels(built) if x.startswith("Updated")],
+                         [layout.updated_label("2026-07-24T17:30:00Z", NOW)])
+        self.assertFalse([h for h in built.hits if h.name == "stale"])
+        stale = layout.build(both, openai_stale=True,
+                             openai_stale_reason="no answer", **kw)
+        self.assertEqual(next(h for h in stale.hits
+                              if h.name == "stale").tooltip, "no answer")
+
+
+class TestPercentLabel(unittest.TestCase):
+    def test_halves_round_up_as_they_do_in_the_title_and_on_the_mac(self):
+        built = layout.build(snap(account(metrics=[metric(pct=12.5)])),
+                             now=NOW)
+        self.assertIn("13%", labels(built))
+
+
 class TestFirstRunMessage(unittest.TestCase):
     """FINDING 1: NO_ACCOUNTS/UNREGISTERED need 2 lines, not SwiftUI's
     implicit 1, or popover_draw._fit middle-truncates them into nonsense —
@@ -1024,6 +1315,12 @@ class TestHeaderAndFooter(unittest.TestCase):
         # independent of whatever the host machine's locale guesses.
         text = layout.updated_label("2026-07-24T18:00:00Z", NOW, hour24=True)
         self.assertRegex(text, r"^Updated \d{2}:\d{2}$")
+
+    def test_updated_label_names_the_day_when_it_is_not_today(self):
+        noon = datetime(2026, 7, 24, 12).astimezone()   # local, any zone
+        self.assertEqual(
+            layout.updated_label("2026-07-21T12:00:00" + noon.isoformat()[-6:],
+                                 noon), "Updated 21 Jul")
 
     def test_updated_label_empty_without_a_stamp(self):
         self.assertEqual(layout.updated_label("", NOW), "")

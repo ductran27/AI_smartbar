@@ -29,9 +29,14 @@ def agy_account(
     gemini_resets: str | None = None,
     p3_pct: float | None = 0.0,
     p3_resets: str | None = None,
+    week: tuple | None = None,
     now: datetime = NOW,
 ) -> model.Account:
     metrics = []
+    if week is not None:
+        metrics.append(model.Metric(
+            key="gemini:7d", label="Gemini 7d", short="Gemini 7d",
+            pct=week[0], resets_at=week[1]))
     if gemini_pct is not None:
         resets = iso(now + timedelta(hours=5)) if gemini_resets is None else gemini_resets
         metrics.append(model.Metric(
@@ -212,6 +217,19 @@ class TestShouldWarmAgy(_EnvGuard):
         ok, reason = warmup.should_warm_agy(acct, "gemini", NOW, {}, NOW)
         self.assertFalse(ok)
         self.assertIn("running", reason)
+
+    def test_a_spent_week_skips_its_own_group_until_it_resets(self):
+        spent = agy_account(week=(100.0, iso(NOW + timedelta(days=3))))
+        ok, reason = warmup.should_warm_agy(spent, "gemini", NOW, {}, NOW)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "weekly limit reached")
+        ok, reason = warmup.should_warm_agy(spent, "3p", NOW, {}, NOW)
+        self.assertTrue(ok, reason)
+        for week in ((100.0, iso(NOW - timedelta(minutes=1))), (99.0, iso(
+                NOW + timedelta(days=3)))):
+            ok, reason = warmup.should_warm_agy(
+                agy_account(week=week), "gemini", NOW, {}, NOW)
+            self.assertTrue(ok, reason)
 
     def test_streak_cooldown_and_cap_are_per_group(self):
         acct = agy_account()
@@ -411,6 +429,101 @@ class TestRunAgyWarmup(_EnvGuard):
             warmup.attempts_today(state, "agy:dev@x.com:gemini", NOW), 1)
         self.assertEqual(
             warmup.attempts_today(state, "agy:dev@x.com:3p", NOW), 0)
+
+    def _skips(self, state, now, acct):
+        """The skip lines one run writes for the Gemini group."""
+        os.environ["SMARTBAR_WARMUP_AGY"] = "gemini"
+        lines = []
+        with mock.patch.object(warmup_runner.agy, "_binary", return_value="/mock/agy"), \
+             mock.patch.object(warmup_runner.agy, "accounts", return_value=[acct]), \
+             mock.patch.object(warmup_runner.agy, "last_error", return_value=""), \
+             mock.patch.object(warmup_runner, "save_state"), \
+             mock.patch.object(warmup_runner.log, "info",
+                               side_effect=lambda msg, *a: lines.append(msg % a)):
+            warmup_runner._run_agy_warmup(state, now)
+        return lines
+
+    def test_a_skip_line_carries_the_reading(self):
+        reset = iso(NOW + timedelta(hours=3))
+        lines = self._skips({}, NOW, agy_account(
+            gemini_pct=1.5, gemini_resets=reset))
+        self.assertEqual(len(lines), 1)
+        self.assertIn("window running", lines[0])
+        self.assertIn("1.5% used", lines[0])
+        self.assertIn(reset, lines[0])
+
+    def test_the_idle_rule_gets_the_reset_time_agy_sent(self):
+        with mock.patch.object(warmup_runner.agy, "_binary", return_value="/mock/agy"), \
+             mock.patch.object(warmup_runner.agy, "accounts",
+                               return_value=[]) as accts:
+            warmup_runner._run_agy_warmup({}, NOW)
+        self.assertIs(accts.call_args.kwargs.get("raw_resets"), True)
+
+    def test_a_window_that_outlasts_its_five_hours_is_logged_every_run(self):
+        state: dict = {}
+        warmup.record_attempt(state, "agy:dev@x.com:gemini", NOW)
+        logged = {}
+        for minutes in (10, 20, 290, 301, 311, 415, 425, 435):
+            now = NOW + timedelta(minutes=minutes)
+            logged[minutes] = len(self._skips(state, now, agy_account(
+                gemini_pct=0.4, now=now)))
+        self.assertEqual(logged, {10: 1, 20: 0, 290: 0, 301: 1, 311: 1,
+                                  415: 1, 425: 0, 435: 0})
+
+    def test_a_failed_read_says_why_once(self):
+        state: dict = {}
+        warnings = []
+        with mock.patch.object(warmup_runner.agy, "_binary", return_value="/mock/agy"), \
+             mock.patch.object(warmup_runner.agy, "accounts", return_value=[]), \
+             mock.patch.object(warmup_runner.agy, "last_error",
+                               side_effect=["timed out", "timed out", "",
+                                            "timed out"]), \
+             mock.patch.object(warmup_runner, "save_state"), \
+             mock.patch.object(warmup_runner.log, "warning",
+                               side_effect=lambda msg, *a: warnings.append(msg % a)):
+            report = warmup_runner._new_report()
+            warmup_runner._run_agy_warmup(state, NOW, report=report)
+            for _ in range(3):
+                warmup_runner._run_agy_warmup(state, NOW)
+        self.assertEqual(len(warnings), 2, warnings)
+        self.assertIn("timed out", warnings[0])
+        self.assertEqual(report["held"], "no usage data")
+
+    def test_the_brakes_survive_a_run_as_another_account(self):
+        state: dict = {}
+        for _ in range(3):
+            warmup.record_attempt(state, "agy:a@x.com:gemini", NOW)
+            warmup.record_failure(state, "agy:a@x.com:gemini", NOW)
+        warmup.record_attempt(state, "gone@x.com", NOW)
+        warmup.prune_state(state, ["agy:b@x.com:gemini"], NOW)
+        self.assertEqual(
+            warmup.attempts_today(state, "agy:a@x.com:gemini", NOW), 3)
+        self.assertEqual(
+            warmup.consecutive_failures(state, "agy:a@x.com:gemini", NOW), 3)
+        self.assertEqual(state["last"], {"agy:a@x.com:gemini": NOW.timestamp()})
+        tomorrow = NOW + timedelta(days=1, minutes=1)
+        warmup.prune_state(state, ["agy:b@x.com:gemini"], tomorrow)
+        self.assertEqual(state["last"], {})
+        self.assertEqual(state["fail"], {})
+        self.assertEqual([d for d in state["days"].values() if d], [])
+
+    def test_the_report_counts_pings_and_names_a_brake(self):
+        state: dict = {}
+        report = warmup_runner._new_report()
+        with mock.patch.object(warmup_runner.agy, "_binary", return_value="/mock/agy"), \
+             mock.patch.object(warmup_runner.agy, "accounts",
+                               return_value=[agy_account()]), \
+             mock.patch.object(warmup_runner, "save_state"), \
+             mock.patch.object(warmup_runner, "notify_failure"), \
+             mock.patch.object(warmup_runner, "ping_agy",
+                               side_effect=[(True, "ok"), (False, "no")]):
+            warmup_runner._run_agy_warmup(state, NOW, report=report)
+            self.assertEqual((report["sent"], report["failed"], report["held"]),
+                             (1, 1, ""))
+            report = warmup_runner._new_report()
+            warmup_runner._run_agy_warmup(state, NOW, report=report)
+        self.assertEqual(report["sent"], 0)
+        self.assertIn("cooldown", report["held"])
 
     def test_failure_streak_notifies_on_first_and_pause_only(self):
         os.environ["SMARTBAR_WARMUP_AGY"] = "gemini"

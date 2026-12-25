@@ -20,9 +20,9 @@ import re
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from smartbar.core import model, portable
+from smartbar.core import model, portable, warmup
 from smartbar.core.reset_countdown_format import parse_iso
 
 DEFAULT_POLL_INTERVAL = 180.0
@@ -242,7 +242,7 @@ def _run(binary: str, args: list, timeout: int) -> subprocess.CompletedProcess:
 def parse_login_status(text: str) -> str | None:
     """Email from `agy login --status` stdout, or None if unrecognized."""
     match = _LOGIN_EMAIL_RE.search(text or "")
-    if not match:
+    if not match or "@" not in match.group(1):
         return None
     return match.group(1).rstrip(".,;:")
 
@@ -260,8 +260,8 @@ def login(binary: str | None = None) -> str | None:
     combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
     if proc.returncode == 0:
         email = parse_login_status(combined)
-        if email:
-            return email
+        if email or "signed in as" in combined.lower():
+            return email    # "Signed in as Gemini API key." is no account
         raise _ProbeError("could not parse email from agy login --status")
     # Exit code 1 with a sign-out message means genuinely logged out; any
     # other failure (broken installation, sandbox/permission error) is a probe
@@ -305,12 +305,23 @@ def _window_span(window: str, bucket_id: str = "") -> str:
     return raw or tail or "quota"
 
 
+def _short(text: str) -> str:
+    return " ".join(text.split())[:160]
+
+
+def _reported_error(data) -> str:
+    """The `error` text agy put in its JSON answer, or ""."""
+    error = data.get("error") if isinstance(data, dict) else None
+    return _short(error) if isinstance(error, str) else ""
+
+
 def parse_usage(text: str, now=None) -> dict:
     """Parse `agy usage --json` stdout into {metric_key: window_dict}.
 
     Converts agy's `remaining_fraction` (0..1 remaining) into AI smartbar's
     v3 `% used` scale (0..100 used). Windows whose reset time has already
-    passed read 0% with no countdown.
+    passed read 0% with no countdown. Raises _ProbeError for an answer that
+    holds no window, so the caller never takes it for news.
     """
     now = now or datetime.now(timezone.utc)
     try:
@@ -321,10 +332,21 @@ def parse_usage(text: str, now=None) -> dict:
         raise _ProbeError("unexpected JSON root from agy usage")
     status = str(data.get("status") or "").upper()
     if status and status != "SUCCESS":
-        raise _ProbeError(f"agy usage status={status}")
+        raise _ProbeError(_reported_error(data) or f"agy usage status={status}")
+    try:
+        metrics = _parse_groups(data, now)
+    except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+        raise _ProbeError("unexpected agy usage output") from exc
+    if not metrics:
+        raise _ProbeError(_reported_error(data) or "no quota windows")
+    return metrics
+
+
+def _parse_groups(data: dict, now) -> dict:
     groups = ((data.get("command") or {}).get("data") or {}).get("groups")
     if not isinstance(groups, list):
-        raise _ProbeError("missing command.data.groups in agy usage output")
+        raise _ProbeError(_reported_error(data) or
+                          "missing command.data.groups in agy usage output")
 
     now_iso = _iso(now.timestamp())
     metrics: dict = {}
@@ -334,7 +356,7 @@ def parse_usage(text: str, now=None) -> dict:
         group_name = (group.get("name") or "").strip()
         group_desc = (group.get("description") or "").strip()
         for bucket in group.get("buckets") or []:
-            if not isinstance(bucket, dict):
+            if not isinstance(bucket, dict) or bucket.get("disabled"):
                 continue
             rem = bucket.get("remaining_fraction")
             if not isinstance(rem, (int, float)):
@@ -358,6 +380,8 @@ def parse_usage(text: str, now=None) -> dict:
                 pct, resets_at = 0.0, ""
             else:
                 resets_at = ""
+            if key in metrics and metrics[key]["pct"] >= pct:
+                continue    # two buckets on one row: the fuller one counts
             metrics[key] = {
                 "label": label,
                 "short": short,
@@ -376,8 +400,14 @@ def fetch_usage(binary: str | None = None, now=None) -> dict:
         return {}
     proc = _run(exe, ["usage", "--json"], USAGE_TIMEOUT)
     if proc.returncode != 0 or not (proc.stdout or "").strip():
-        detail = (proc.stderr or proc.stdout or "").strip()[:160]
-        raise _ProbeError(f"agy usage failed (rc={proc.returncode}): {detail}")
+        try:
+            data, plain = json.loads(proc.stdout or ""), ""
+        except ValueError:
+            data, plain = None, proc.stdout or ""
+        detail = _short(proc.stderr or plain)
+        raise _ProbeError(
+            _reported_error(data) or f"agy usage failed (rc={proc.returncode})"
+            + (f": {detail}" if detail else ""))
     return parse_usage(proc.stdout, now=now)
 
 
@@ -400,25 +430,38 @@ def remove_account(email: str) -> None:
 
     Refuses the live signed-in login because the next sync would immediately
     re-register it (same rule as core/codex.py). When SMARTBAR_AGY_SWITCHER
-    is configured, also asks the switcher to remove the saved entry.
+    is configured, also asks the switcher to remove an entry it saved, and
+    keeps the card when it refuses. That deletes a credential, so the live
+    login is asked for again first: the registry can be a poll behind.
     """
+    live_error = ("this is the live agy login — run `agy logout` "
+                  "first, then remove the card it leaves")
     reg = _load_registry()
     accounts_map = reg.get("accounts") or {}
     if (reg.get("active") or "") == email:
-        raise ValueError("this is the live agy login — run `agy logout` "
-                         "first, then remove the card it leaves")
+        raise ValueError(live_error)
     removed = False
     sw = switcher_binary()
     if sw:
         try:
-            proc = _run(sw, ["remove", email], SWITCHER_TIMEOUT)
+            live = login() or ""
+            saved = next((item for item in switcher_accounts(sw) or []
+                          if item["email"].casefold() == email.casefold()), None)
         except _ProbeError as exc:
-            raise ValueError(f"switcher remove failed: {exc}") from exc
-        if proc.returncode == 0:
+            raise ValueError(f"cannot check the live agy login: {exc}") from exc
+        if (live.casefold() == email.casefold()
+                or (saved is not None and saved["active"])):
+            raise ValueError(live_error)
+        if saved is not None:
+            try:
+                proc = _run(sw, ["remove", saved["email"]], SWITCHER_TIMEOUT)
+            except _ProbeError as exc:
+                raise ValueError(f"switcher remove failed: {exc}") from exc
+            if proc.returncode != 0:
+                raise ValueError(
+                    _short(proc.stderr or proc.stdout or "")
+                    or f"switcher remove failed (rc={proc.returncode})")
             removed = True
-        elif email not in accounts_map:
-            detail = (proc.stderr or proc.stdout or "").strip()[:160]
-            raise ValueError(detail or f"no remembered AGY account {email!r}")
     if email in accounts_map:
         del accounts_map[email]
         _save_registry(reg)
@@ -436,23 +479,39 @@ def _poll_due(reg: dict, now, fresh: bool) -> bool:
     return (now - last).total_seconds() >= poll_interval()
 
 
-def _sync_with_status(now, *, fresh: bool = False) -> tuple[dict, str]:
+def _poll_state(reg: dict) -> tuple:
+    return reg.get("active"), reg.get("lastPolledAt")
+
+
+def _superseded(loaded: tuple, latest: dict, now) -> bool:
+    """Whether a later poll or an account switch wrote the registry while
+    this poll ran; `loaded` is the _poll_state it started from."""
+    if not latest or _poll_state(latest) == loaded:
+        return False
+    polled = parse_iso(latest.get("lastPolledAt") or "")
+    return polled is None or polled > now
+
+
+def _sync_with_status(now, *, fresh: bool = False) -> tuple[dict, str, bool]:
     """Fold the live `agy` login + quota usage into the local registry.
 
-    Returns `(reg, error)`. On any transient probe error (offline, timeout,
-    CLI error), preserves the last-good registry untouched so the tab does not
-    flash empty on a hiccup, and surfaces the error for stale indicators.
+    Returns `(reg, error, login_known)`; login_known is False when this poll
+    could not ask `agy` who is signed in. On any transient probe error
+    (offline, timeout, CLI error), preserves the last-good registry untouched
+    so the tab does not flash empty on a hiccup, and surfaces the error for
+    stale indicators.
     """
     global _last_error
     reg = _load_registry()
     if not _poll_due(reg, now, fresh):
-        return reg, _last_error
+        return reg, _last_error, True
     exe = _binary()
     if not exe:
-        _last_error = ""
-        return reg, ""
+        _last_error = "agy not found" if reg.get("accounts") else ""
+        return reg, _last_error, False
 
     before = json.dumps(reg, sort_keys=True)
+    loaded = _poll_state(reg)
     known = set(reg.get("accounts") or {})
     now_iso = _iso(now.timestamp())
     probe_error = ""
@@ -462,13 +521,14 @@ def _sync_with_status(now, *, fresh: bool = False) -> tuple[dict, str]:
     # check login first so we don't spawn `agy usage` unnecessarily.
     usage_result = None
     usage_error = None
-    if reg.get("active"):
-        def _probe_usage():
-            try:
-                return fetch_usage(exe, now=now), None
-            except _ProbeError as exc:
-                return None, exc
 
+    def _probe_usage():
+        try:
+            return fetch_usage(exe, now=now), None
+        except _ProbeError as exc:
+            return None, exc
+
+    if reg.get("active"):
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             login_fut = pool.submit(login, exe)
             usage_fut = pool.submit(_probe_usage)
@@ -477,14 +537,31 @@ def _sync_with_status(now, *, fresh: bool = False) -> tuple[dict, str]:
             except _ProbeError as exc:
                 usage_fut.result()  # drain before returning
                 _last_error = str(exc)
-                return reg, _last_error
+                return reg, _last_error, False
             usage_result, usage_error = usage_fut.result()
+        if email and email != reg["active"]:
+            # The usage was asked for while the login changed, so it can
+            # still be the previous account's.
+            usage_result, usage_error = _probe_usage()
     else:
         try:
             email = login(exe)
         except _ProbeError as exc:
             _last_error = str(exc)
-            return reg, _last_error
+            return reg, _last_error, False
+        if email:
+            usage_result, usage_error = _probe_usage()
+
+    login_moved = False
+    if email and usage_error is None:
+        # Usage names no account, so it is this login's only if the login is
+        # still the same once it has been read.
+        try:
+            after_usage = login(exe)
+            login_moved = after_usage != email
+            email = after_usage
+        except _ProbeError as exc:
+            usage_error = exc
 
     if email:
         if reg.get("active") != email:
@@ -494,12 +571,9 @@ def _sync_with_status(now, *, fresh: bool = False) -> tuple[dict, str]:
             reg["active"] = email
         entry = reg.setdefault("accounts", {}).setdefault(
             email, {"lastSeen": now_iso})
-        if usage_result is None and usage_error is None:
-            try:
-                usage_result = fetch_usage(exe, now=now)
-            except _ProbeError as exc:
-                usage_error = exc
-        if usage_error is not None:
+        if login_moved:
+            reg.pop("lastPolledAt", None)   # read the new login's usage next
+        elif usage_error is not None:
             # Login succeeded even if usage failed — keep existing metrics
             # if any, and don't stamp lastPolledAt so the next poll retries.
             probe_error = str(usage_error)
@@ -519,6 +593,9 @@ def _sync_with_status(now, *, fresh: bool = False) -> tuple[dict, str]:
     after = json.dumps(reg, sort_keys=True)
     if after != before:
         latest = _load_registry()
+        if _superseded(loaded, latest, now):
+            _last_error = ""
+            return latest, "", True
         if "accounts" in latest:
             for gone in known - set(latest["accounts"]) - {reg.get("active")}:
                 reg["accounts"].pop(gone, None)
@@ -527,7 +604,7 @@ def _sync_with_status(now, *, fresh: bool = False) -> tuple[dict, str]:
         except OSError:
             pass
     _last_error = probe_error
-    return reg, probe_error
+    return reg, probe_error, True
 
 
 def _sync(now, *, fresh: bool = False) -> dict:
@@ -549,7 +626,18 @@ def _metric_order(key: str) -> tuple:
     return (group_rank, prefix, 1, 0.0, key)
 
 
-def _rows(entry: dict, active: bool, now) -> list:
+def _not_started(key: str, window: dict, resets) -> bool:
+    """A 5h window nobody has used yet. agy gives it a reset time of five
+    hours from the moment it is asked, so a countdown to it never runs down.
+    The rule of warmup.agy_window_idle, at the time of the reading."""
+    measured = parse_iso(window.get("at") or "")
+    if not key.endswith(":5h") or measured is None or resets is None:
+        return False
+    full = timedelta(hours=5, minutes=-warmup.AGY_WINDOW_SLACK_MINUTES)
+    return float(window.get("pct") or 0.0) <= 0 and resets - measured >= full
+
+
+def _rows(entry: dict, active: bool, now, raw_resets: bool = False) -> list:
     """Stored window snapshots -> ordered model.Metric rows."""
     stored = entry.get("metrics") or {}
     rows = []
@@ -563,6 +651,8 @@ def _rows(entry: dict, active: bool, now) -> list:
                 continue
         elif resets is not None and resets <= now:
             pct, resets_at = 0.0, ""
+        if not raw_resets and _not_started(key, window, resets):
+            resets_at = ""
         rows.append(model.Metric(
             key=key,
             label=window.get("label") or key,
@@ -573,16 +663,20 @@ def _rows(entry: dict, active: bool, now) -> list:
     return rows
 
 
-def accounts(now=None, *, fresh: bool = False) -> list:
+def accounts(now=None, *, fresh: bool = False,
+             raw_resets: bool = False) -> list:
     """[model.Account] for the AGY tab: live login first, then remembered
     (signed-out, read-only) accounts by last-seen. [] when disabled or when
-    this machine has never seen an agy login."""
+    this machine has never seen an agy login.
+
+    A 5h window that has not started carries no reset time; `raw_resets`
+    keeps the one agy reported, for the warm-up rule."""
     global _last_error
     if not enabled():
         _last_error = ""
         return []
     now = now or datetime.now(timezone.utc)
-    reg, probe_err = _sync_with_status(now, fresh=fresh)
+    reg, probe_err, login_known = _sync_with_status(now, fresh=fresh)
     entries = reg.get("accounts") or {}
     active_email = reg.get("active") or ""
 
@@ -598,7 +692,8 @@ def accounts(now=None, *, fresh: bool = False) -> list:
     if sw_items:
         sw_by_email = {item["email"]: item for item in sw_items}
         sw_active = next((item["email"] for item in sw_items if item["active"]), "")
-        if sw_active:
+        # The login agy itself reports wins; the switcher's list can lag it.
+        if sw_active and not (login_known and active_email):
             active_email = sw_active
         ordered = []
         seen: set[str] = set()
@@ -632,7 +727,7 @@ def accounts(now=None, *, fresh: bool = False) -> list:
                 fetched_at = entry.get("measuredAt") or ""
             account = model.Account(
                 number=number, email=email, active=is_active, ok=ok,
-                status=status, metrics=_rows(entry, is_active, now),
+                status=status, metrics=_rows(entry, is_active, now, raw_resets),
                 fetched_at=fetched_at, switchable=switchable)
             account.plan = plan
             account.provider = "agy"
@@ -650,7 +745,7 @@ def accounts(now=None, *, fresh: bool = False) -> list:
         account = model.Account(
             number=number, email=email, active=is_active, ok=is_active,
             status="ok" if is_active else "signed_out",
-            metrics=_rows(entry, is_active, now),
+            metrics=_rows(entry, is_active, now, raw_resets),
             fetched_at=entry.get("measuredAt") or "")
         account.plan = entry.get("plan") or ""
         account.provider = "agy"
@@ -683,6 +778,8 @@ def payload(now=None, *, fresh: bool = True) -> dict:
             "switchable": bool(account.switchable),
             "status": account.status,
             "stateText": model.state_text(account),
+            # agy keeps saved resets out of `usage --json`, so none are known.
+            "savedResetsText": model.saved_resets_text(account, now),
             "updatedAt": account.fetched_at,
             "metrics": [{"key": m.key, "label": m.label, "short": m.short,
                          "detail": m.detail, "pct": m.pct, "resetsAt": m.resets_at}

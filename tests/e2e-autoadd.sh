@@ -5,6 +5,8 @@
 #          shows the active account.
 #   Run B: MOCK_ADD_FAIL=1 -> add fails once; the cooldown holds further
 #          attempts despite continued polls.
+#   Run C: a different login appears in the Claude config between two polls
+#          -> the app fetches it within seconds.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BIN="macos-swift/.build/release/AISmartbar"
@@ -35,6 +37,50 @@ MOCK="$PWD/tests/mocks/mock-cswap-autoadd"
 # disabled the app must write no presence state at all, so its absence in the
 # directory we handed the child is the race-free form of the same assertion.
 
+# CLAUDE_CONFIG_DIR keeps the login watch off the user's own login. With
+# SMARTBAR_CSWAP set and no interpreter named, the app runs only the mock.
+launch() {
+  SMARTBAR_CSWAP="$MOCK" SMARTBAR_CSWAP_PYTHON= \
+    CLAUDE_CONFIG_DIR="$state/claude" \
+    MOCK_STATE_DIR="$state" MOCK_ADD_FAIL="$1" SMARTBAR_INTERVAL="$2" \
+    SMARTBAR_PRESENCE=off SMARTBAR_CACHE_DIR="$state/cache" \
+    SMARTBAR_OPENAI=off \
+    SMARTBAR_AGY=off \
+    "$BIN" >/dev/null 2>&1 &
+  pid=$!
+}
+
+sign_in() {
+  mkdir -p "$state/claude"
+  printf '{"oauthAccount":{"accountUuid":"%s","emailAddress":"%s@x.com"}}' \
+    "$1" "$1" > "$state/claude/.claude.json.new"
+  mv "$state/claude/.claude.json.new" "$state/claude/.claude.json"
+}
+
+run_login_case() {
+  state=$(mktemp -d)
+  pid=""
+  trap '[ -z "${pid:-}" ] || kill "$pid" 2>/dev/null || true; [ -z "${state:-}" ] || rm -rf "$state"; true' EXIT
+  : > "$state/calls.log"
+  : > "$state/registered"
+  sign_in first
+  launch 0 600
+  sleep 7
+  local before after
+  before=$(grep -c " list --json$" "$state/calls.log" || true)
+  sign_in second
+  sleep 10   # one watch interval, the settling time and the fetch
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  after=$(grep -c " list --json$" "$state/calls.log" || true)
+  if [ "$before" -ne 1 ] || [ "$after" -ne 2 ]; then
+    echo "FAIL(new-login): $before fetches before the login, $after after it (want 1 and 2)"
+    cat "$state/calls.log"; exit 1
+  fi
+  echo "PASS(new-login): fetched without waiting for the next poll"
+  rm -rf "$state"
+}
+
 run_case() {
   local name="$1" add_fail="$2" want_adds="$3"
   # `state` and `pid` are deliberately NOT local: the EXIT trap below
@@ -49,14 +95,8 @@ run_case() {
   # REAL app, polling the mock every 2 s forever.
   trap '[ -z "${pid:-}" ] || kill "$pid" 2>/dev/null || true; [ -z "${state:-}" ] || rm -rf "$state"; true' EXIT
   : > "$state/calls.log"
-  SMARTBAR_CSWAP="$MOCK" MOCK_STATE_DIR="$state" MOCK_ADD_FAIL="$add_fail" \
-    SMARTBAR_INTERVAL=2 \
-    SMARTBAR_PRESENCE=off SMARTBAR_CACHE_DIR="$state/cache" \
-    SMARTBAR_OPENAI=off \
-    SMARTBAR_AGY=off \
-    "$BIN" >/dev/null 2>&1 &
-  pid=$!
-  sleep 9   # ≥4 poll cycles at 2s
+  launch "$add_fail" 2
+  sleep 9
   kill "$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
 
@@ -81,6 +121,11 @@ run_case() {
   rm -rf "$state"
 }
 
-run_case "register-on-login" 0 1
-run_case "cooldown-on-failure" 1 1
+# Side by side: each has its own state folder and app process.
+run_case "register-on-login" 0 1 & first=$!
+run_case "cooldown-on-failure" 1 1 & second=$!
+run_login_case & third=$!
+failed=0
+for job in "$first" "$second" "$third"; do wait "$job" || failed=1; done
+[ "$failed" -eq 0 ] || exit 1
 echo "E2E auto-registration: ALL PASS"

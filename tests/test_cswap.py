@@ -85,18 +85,51 @@ class TestParse(unittest.TestCase):
         # cswap emits a literal null for a reading it has no value for yet.
         # The two-arg .get default only substitutes an ABSENT key, so a
         # present null used to crash the entire parse (float(None)/int(None))
-        # rather than degrading the one field. codex.py already guards these.
+        # rather than degrading the one field. A window without a figure is
+        # left out: 0% would make its account the best one to switch to.
         data = {"schemaVersion": 1, "accounts": [{
             "number": None, "email": None, "organizationName": None,
             "active": True, "usageStatus": "ok",
             "usage": {"fiveHour": {"pct": None, "resetsAt": None,
-                                   "countdown": None}}}]}
+                                   "countdown": None},
+                      "sevenDay": {"pct": 4, "resetsAt": None,
+                                   "countdown": None},
+                      "spend": None, "scoped": None}}]}
         snap = cswap.parse_snapshot(json.dumps(data))
         acct = snap.accounts[0]
         self.assertEqual((acct.number, acct.email, acct.org), (0, "?", ""))
-        self.assertEqual(acct.metrics[0].pct, 0.0)
+        self.assertEqual([m.key for m in acct.metrics], ["7d"])
         self.assertEqual(acct.metrics[0].resets_at, "")
         self.assertEqual(acct.metrics[0].countdown, "")
+
+    def test_a_failed_read_keeps_the_last_reading_apart(self):
+        data = {"schemaVersion": 1, "accounts": [{
+            "number": 1, "email": "a@x.com", "active": True,
+            "usageStatus": "unavailable", "usage": None,
+            "usageError": "http-429", "usageRetryAt": "2026-12-24T20:05:00Z",
+            "lastGoodUsage": {"sevenDay": {"pct": 40.0}},
+            "lastGoodFetchedAt": OLD, "disabled": True}]}
+        acct = cswap.parse_snapshot(json.dumps(data)).accounts[0]
+        self.assertFalse(acct.ok)
+        self.assertEqual(acct.metrics, [])
+        self.assertEqual([m.pct for m in acct.last_good], [40.0])
+        self.assertEqual(acct.last_good_at, OLD)
+        self.assertEqual(acct.usage_error, "http-429")
+        self.assertEqual(acct.retry_at, "2026-12-24T20:05:00Z")
+        self.assertTrue(acct.disabled)
+
+    def test_a_shared_login_warns_on_both_cards(self):
+        data = json.loads(_payload((OLD, False), (NEW, True), (MID, False)))
+        data["lockstepUsageWarnings"] = [
+            "Account-1 and Account-3 report the same usage"]
+        data["duplicateAccountWarnings"] = [
+            "Account-1 and Account-2 hold the same credential (Account-2 is "
+            "the active one)", "Account-1 and Account-9 hold the same one"]
+        found = cswap.parse_snapshot(json.dumps(data)).accounts
+        self.assertEqual([a.warning for a in found],
+                         ["Same login as a2@x.com. Sign in again",
+                          "Same login as a1@x.com. Sign in again",
+                          "Same usage as a1@x.com. May be one login"])
 
 
 OLD = "2026-07-20T01:00:00Z"
@@ -143,11 +176,11 @@ class TestSnapshotStamp(unittest.TestCase):
                                              (MID, False)))
         self.assertEqual(snap.fetched_at, NEW)
 
-    def test_active_slot_without_a_stamp_falls_back(self):
+    def test_active_slot_without_a_stamp_borrows_none(self):
         data = json.loads(_payload((OLD, False), (NEW, True)))
         del data["accounts"][1]["usageFetchedAt"]
         snap = cswap.parse_snapshot(json.dumps(data))
-        self.assertEqual(snap.fetched_at, OLD)
+        self.assertEqual(snap.fetched_at, "")
 
     def test_no_stamps_at_all_is_empty(self):
         self.assertEqual(cswap.snapshot_stamp([]), "")

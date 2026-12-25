@@ -18,7 +18,10 @@ import ntpath
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from smartbar import warmup_runner
@@ -41,17 +44,19 @@ class Env(unittest.TestCase):
 class TestPingArgv(Env):
     def test_post_dashdash_is_claude_args_only(self):
         argv = warmup_runner.ping_argv(2, ["--model", "haiku"])
-        self.assertEqual(argv, ["/mock/bin/cswap", "run", "2", "--",
+        self.assertEqual(argv, ["/mock/bin/cswap", "run", "2",
+                                "--no-share-history", "--",
                                 "--model", "haiku", "-p", ".",
                                 "--max-turns", "1", "--strict-mcp-config",
-                                "--setting-sources", "local"])
+                                "--setting-sources", "local",
+                                "--no-session-persistence"])
         # Regression: the claude binary path must NOT be smuggled in as an
         # argument — cswap resolves the binary itself.
         self.assertFalse(any(token.endswith("/claude") for token in argv))
 
     def test_plain_retry_has_no_model_flag(self):
         argv = warmup_runner.ping_argv(1, [])
-        self.assertEqual(argv[3], "--")
+        self.assertEqual(argv[argv.index("--") + 1], "-p")
         self.assertNotIn("--model", argv)
 
 
@@ -302,24 +307,59 @@ class TestNotifyFailureChoosesByPlatform(unittest.TestCase):
         run.assert_not_called()
 
 
-class TestPingForwardsNoWindow(Env):
-    """ping() must splat portable.no_window() into its subprocess.run call,
-    so a windowed host never flashes a console for the ping.
+class TestPingRunsInItsOwnSession(Env):
+    """ping() must splat portable.own_session() into its subprocess.run call:
+    launchd ends the agent's whole process group when an update reloads it,
+    and a claude that dies while it refreshes a token signs the slot out. On
+    Windows the same kwargs keep a console from flashing.
 
     Proven by substituting a sentinel rather than faking a whole platform:
     portable's own platform branch is already covered by
     tests/test_portable.py, and the wiring is what this file owns.
     """
 
-    def test_the_no_window_kwargs_reach_subprocess_run(self):
-        sentinel = {"creationflags": 0x08000000}
+    def test_the_own_session_kwargs_reach_subprocess_run(self):
+        sentinel = {"start_new_session": True}
         done = mock.Mock(returncode=0, stdout="", stderr="")
-        with mock.patch.object(warmup_runner.portable, "no_window",
+        with mock.patch.object(warmup_runner.portable, "own_session",
                                return_value=sentinel), \
              mock.patch.object(warmup_runner.subprocess, "run",
                                return_value=done) as run:
             warmup_runner.ping(1, "/mock/bin/claude")
-        self.assertEqual(run.call_args.kwargs.get("creationflags"), 0x08000000)
+        self.assertIs(run.call_args.kwargs.get("start_new_session"), True)
+
+    def test_the_ping_does_not_hold_the_cswap_lane(self):
+        depth = []
+        done = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(warmup_runner.subprocess, "run",
+                               side_effect=lambda *a, **k: (
+                                   depth.append(warmup_runner.cswap._lane_depth),
+                                   done)[1]):
+            warmup_runner.ping(1, "/mock/bin/claude")
+        self.assertEqual(depth, [0])
+
+
+class TestPingFallsBackOnlyForTheModel(Env):
+    def _ping(self, *results):
+        with mock.patch.object(warmup_runner.subprocess, "run",
+                               side_effect=[mock.Mock(returncode=rc, stdout=out,
+                                                      stderr=err)
+                                            for rc, out, err in results]) as run:
+            answer = warmup_runner.ping(1, "/mock/bin/claude")
+        return answer, run.call_count
+
+    def test_a_refused_model_is_retried_on_the_default_one(self):
+        refused = "There's an issue with the selected model (claude-haiku-4-5)."
+        with self.assertLogs(warmup_runner.log, level="WARNING"):
+            (ok, _), calls = self._ping((1, refused, "note"), (0, "pong", ""))
+        self.assertTrue(ok)
+        self.assertEqual(calls, 2)
+
+    def test_any_other_failure_is_not_repeated(self):
+        (ok, detail), calls = self._ping((1, "You've hit your weekly limit", ""))
+        self.assertFalse(ok)
+        self.assertIn("weekly limit", detail)
+        self.assertEqual(calls, 1)
 
 
 class TestRunOnceGatesPerAccount(Env):
@@ -341,12 +381,14 @@ class TestRunOnceGatesPerAccount(Env):
     chose to hand it.
     """
 
-    def _run(self, accounts):
+    def _run(self, accounts, session_safe=True):
         """run_once() over `accounts`, returning the slot numbers it pinged."""
         from smartbar.core.model import Snapshot
         pinged = []
         with mock.patch.object(warmup_runner.cswap, "fetch",
                                return_value=Snapshot(accounts=accounts)), \
+             mock.patch.object(warmup_runner.engine, "keeps_session_tokens",
+                               return_value=session_safe), \
              mock.patch.object(warmup_runner, "claude_binary",
                                return_value="/mock/bin/claude"), \
              mock.patch.object(warmup_runner, "load_state", return_value={}), \
@@ -385,6 +427,13 @@ class TestRunOnceGatesPerAccount(Env):
         pinged = self._run([self._account(1, 1, now),      # fresh reading
                             self._account(2, 180, now)])   # 3h-old reading
         self.assertEqual(pinged, [1], "the stale account must not warm")
+
+    def test_an_engine_that_loses_session_tokens_warms_the_active_slot_only(self):
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc)
+        accounts = [self._account(1, 1, now), self._account(2, 1, now)]
+        self.assertEqual(self._run(accounts, session_safe=False), [1])
+        self.assertEqual(self._run(accounts, session_safe=True), [1, 2])
 
     def test_a_dead_credential_is_still_named_as_such_not_as_stale(self):
         """A slot with no usage data must report WHY, through the real wiring.
@@ -435,6 +484,10 @@ class TestWarmupPrefsAndControls(unittest.TestCase):
             k: os.environ.get(k)
             for k in ("SMARTBAR_WARMUP_QUIET", "SMARTBAR_WARMUP_AGY", "SMARTBAR_CACHE_DIR")
         }
+        installed = mock.patch.object(warmup_runner, "scheduled",
+                                      return_value=True)
+        self.scheduled = installed.start()
+        self.addCleanup(installed.stop)
         warmup_runner.CACHE_DIR = self.tmp.name
         warmup_runner.STATE_FILE = os.path.join(self.tmp.name, "warmup-state.json")
         os.environ.pop("SMARTBAR_WARMUP_QUIET", None)
@@ -476,9 +529,43 @@ class TestWarmupPrefsAndControls(unittest.TestCase):
         self.assertEqual(cleared["quiet"], "")
         self.assertEqual(cleared["summary"], "Active")
 
+    def test_a_missing_agent_is_not_reported_as_active(self):
+        self.scheduled.return_value = False
+        status = warmup_runner.status_payload()
+        self.assertIs(status["scheduled"], False)
+        self.assertEqual(status["summary"], "Not installed")
+        self.scheduled.return_value = None       # cron, Task Scheduler
+        status = warmup_runner.status_payload()
+        self.assertIsNone(status["scheduled"])
+        self.assertEqual(status["summary"], "Active")
+
+    def test_two_changes_at_once_are_both_kept(self):
+        load = warmup_runner.load_prefs
+
+        def slow_load():
+            prefs = load()
+            time.sleep(0.2)
+            return prefs
+        with mock.patch.object(warmup_runner, "load_prefs", slow_load):
+            threads = [threading.Thread(target=warmup_runner.save_prefs, kwargs=kw)
+                       for kw in ({"paused": True}, {"quiet": "23-05"})]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(warmup_runner.load_prefs(),
+                         {"paused": True, "quiet": "23-05"})
+
+    def test_a_busy_prefs_lock_does_not_drop_the_change(self):
+        with mock.patch.object(warmup_runner, "PREFS_LOCK_WAIT", 0), \
+             mock.patch.object(warmup_runner.portable, "lock", return_value=None):
+            warmup_runner.save_prefs(paused=True)
+        self.assertEqual(warmup_runner.load_prefs(), {"paused": True})
+
     def test_paused_skips_scheduled_run_but_manual_runs(self):
         warmup_runner.save_prefs(paused=True)
-        with mock.patch.object(warmup_runner, "claude_binary",
+        with mock.patch.object(warmup_runner.portable, "setup_log"), \
+             mock.patch.object(warmup_runner, "claude_binary",
                                return_value="/mock/claude") as cb, \
              mock.patch.object(warmup_runner.cswap, "fetch") as fetch, \
              mock.patch.object(warmup_runner, "_run_agy_warmup",
@@ -497,6 +584,96 @@ class TestWarmupPrefsAndControls(unittest.TestCase):
             agy_run.assert_called_once()
             # Manual run bypasses quiet hours by passing quiet="".
             self.assertEqual(agy_run.call_args.kwargs.get("quiet"), "")
+
+
+class TestScheduled(unittest.TestCase):
+    def test_the_agent_plist_decides_on_macos(self):
+        with tempfile.TemporaryDirectory() as home, \
+             mock.patch.object(warmup_runner, "AGENT_PLIST",
+                               os.path.join(home, "warmup.plist")), \
+             mock.patch.object(warmup_runner.sys, "platform", "darwin"):
+            self.assertIs(warmup_runner.scheduled(), False)
+            open(warmup_runner.AGENT_PLIST, "w").close()
+            self.assertIs(warmup_runner.scheduled(), True)
+
+    def test_unknown_elsewhere(self):
+        with mock.patch.object(warmup_runner.sys, "platform", "linux"):
+            self.assertIsNone(warmup_runner.scheduled())
+
+
+class TestReport(unittest.TestCase):
+    """What a manual pass tells the app, through the real run_once()."""
+
+    def setUp(self):
+        self.state = {}
+        self.infos = []
+        self.now = datetime.now(timezone.utc)
+
+    def _account(self, number=1, **fields):
+        from smartbar.core.model import Account, Metric
+        reset = fields.pop("resets_at", "")
+        values = dict(number=number, email=f"a{number}@x.com",
+                      active=number == 1, ok=True, status="ok",
+                      fetched_at=self.now.isoformat(),
+                      metrics=[Metric(key="5h", label="5h", short="5h",
+                                      pct=0.0, resets_at=reset)])
+        values.update(fields)
+        return Account(**values)
+
+    def _run(self, *accounts, ping=(True, "ok"), lock=True):
+        from smartbar.core.model import Snapshot
+        report = {}
+        with mock.patch.object(warmup_runner.cswap, "fetch",
+                               return_value=Snapshot(accounts=list(accounts))), \
+             mock.patch.object(warmup_runner.engine, "keeps_session_tokens",
+                               return_value=False), \
+             mock.patch.object(warmup_runner, "claude_binary",
+                               return_value="/mock/bin/claude"), \
+             mock.patch.object(warmup_runner, "load_state",
+                               return_value=self.state), \
+             mock.patch.object(warmup_runner, "save_state"), \
+             mock.patch.object(warmup_runner, "notify_failure"), \
+             mock.patch.object(warmup_runner, "_run_agy_warmup",
+                               return_value=(0, [])), \
+             mock.patch.object(warmup_runner.portable, "lock",
+                               return_value=mock.Mock() if lock else None), \
+             mock.patch.object(warmup_runner, "ping", return_value=ping), \
+             mock.patch.object(warmup_runner.log, "error"), \
+             mock.patch.object(warmup_runner.log, "info",
+                               side_effect=lambda msg, *a: self.infos.append(
+                                   msg % a if a else msg)):
+            warmup_runner.run_once(manual=True, report=report)
+        return report
+
+    def test_a_sent_and_a_failed_ping_are_counted(self):
+        self.assertEqual(self._run(self._account()),
+                         {"busy": False, "sent": 1, "failed": 0, "held": ""})
+        self.state = {}
+        self.assertEqual(self._run(self._account(), ping=(False, "no")),
+                         {"busy": False, "sent": 0, "failed": 1, "held": ""})
+
+    def test_a_run_already_going_is_busy(self):
+        self.assertTrue(self._run(self._account(), lock=False)["busy"])
+
+    def test_a_brake_on_an_idle_window_is_named(self):
+        for _ in range(3):
+            warmup_runner.warmup.record_failure(self.state, "a1@x.com", self.now)
+        self.assertIn("3 failures", self._run(self._account())["held"])
+
+    def test_a_running_window_is_not_held(self):
+        later = (self.now + timedelta(hours=2)).isoformat()
+        self.assertEqual(self._run(self._account(resets_at=later))["held"], "")
+
+    def test_no_reading_at_all_is_not_no_idle_window(self):
+        dead = self._account(ok=False, status="relogin_required", metrics=[])
+        self.assertEqual(self._run(dead)["held"], "no usage data")
+
+    def test_the_same_skip_is_logged_once(self):
+        idle = self._account(number=2)
+        self._run(idle)
+        self._run(idle)
+        skips = [line for line in self.infos if line.startswith("skip #2")]
+        self.assertEqual(len(skips), 1, skips)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -31,11 +32,11 @@ class Env(unittest.TestCase):
         # failed every "no interpreter" case. Both variables, because
         # expanduser() reads HOME on POSIX and USERPROFILE on Windows.
         os.environ["HOME"] = os.environ["USERPROFILE"] = self.tmp.name
-        cswap._combined_unsupported = False  # reset the per-process latch
+        cswap._combined_off_until = 0.0  # reset the per-process latch
 
     def tearDown(self):
         self.tmp.cleanup()
-        cswap._combined_unsupported = False
+        cswap._combined_off_until = 0.0
         for name, value in self.saved.items():
             if value is None:
                 os.environ.pop(name, None)
@@ -217,7 +218,7 @@ class TestSubprocessDecoding(Env):
 
 class TestPrimer(Env):
     def test_primer_code_compiles(self):
-        compile(cswap.PRIMER_CODE, "<primer>", "exec")
+        compile(cswap.DUE_CODE + cswap.PRIMER_CODE, "<primer>", "exec")
 
     def test_prime_fresh_false_without_interpreter(self):
         os.environ["SMARTBAR_CSWAP"] = write_script(self.tmp.name, "cswap",
@@ -279,17 +280,35 @@ class TestCombined(Env):
         os.environ["SMARTBAR_CSWAP_PYTHON"] = sys.executable
         with mock.patch.object(cswap, "COMBINED_CODE", "import sys; sys.exit(97)"):
             self.assertIsNone(cswap.fetch_combined())
-        self.assertTrue(cswap._combined_unsupported)
+        self.assertTrue(cswap._combined_off())
         # Latched: not even attempted again (a crashing program would throw
         # if it ran — the latch means we never get that far).
         with mock.patch.object(cswap, "COMBINED_CODE", "import sys; sys.exit(0)"):
             self.assertIsNone(cswap.fetch_combined())
 
+    def test_the_latch_expires(self):
+        """An update of claude-swap that is under way also exits 97."""
+        os.environ["SMARTBAR_CSWAP_PYTHON"] = sys.executable
+        with mock.patch.object(cswap, "COMBINED_CODE", "import sys; sys.exit(97)"):
+            cswap.fetch_combined()
+        with mock.patch.object(cswap, "COMBINED_CODE", "print('again')"), \
+                mock.patch.object(cswap, "_combined_off_until",
+                                  cswap._combined_off_until - cswap.COMBINED_RETRY - 1):
+            self.assertEqual(cswap.fetch_combined().strip(), "again")
+
+    def test_a_timeout_does_not_start_a_second_list(self):
+        os.environ["SMARTBAR_CSWAP_PYTHON"] = sys.executable
+        with mock.patch.object(cswap.subprocess, "run", side_effect=
+                               subprocess.TimeoutExpired("cswap", 1)) as run:
+            with self.assertRaises(cswap.CswapTimeout):
+                cswap.fetch(fresh=True)
+        self.assertEqual(run.call_count, 1)
+
     def test_nonzero_exit_falls_back_without_latching(self):
         os.environ["SMARTBAR_CSWAP_PYTHON"] = sys.executable
         with mock.patch.object(cswap, "COMBINED_CODE", "import sys; sys.exit(1)"):
             self.assertIsNone(cswap.fetch_combined())
-        self.assertFalse(cswap._combined_unsupported)
+        self.assertFalse(cswap._combined_off())
 
     def test_fetch_fresh_falls_back_to_binary_on_combined_failure(self):
         with open(FIXTURE) as handle:
@@ -306,6 +325,257 @@ class TestCombined(Env):
             snap = cswap.fetch(fresh=True)
         run.assert_called_once_with(["list", "--json"])
         self.assertTrue(snap.accounts)
+
+
+class TestLane(Env):
+    """One cswap process at a time, in this process and across processes."""
+
+    def setUp(self):
+        super().setUp()
+        self.cache = mock.patch.dict(os.environ,
+                                     {"SMARTBAR_CACHE_DIR": self.tmp.name})
+        self.cache.start()
+        self.addCleanup(self.cache.stop)
+        self.path = os.path.join(self.tmp.name, cswap.LANE_FILE)
+
+    def test_the_lock_file_is_held_only_inside(self):
+        with cswap.lane():
+            self.assertIsNone(cswap.portable.lock(self.path))
+            with cswap.lane():      # nested: the same holder
+                pass
+            self.assertIsNone(cswap.portable.lock(self.path))
+        free = cswap.portable.lock(self.path)
+        self.assertIsNotNone(free)
+        free.close()
+
+    def test_it_waits_for_another_process_and_then_gives_up(self):
+        other = cswap.portable.lock(self.path)
+        self.addCleanup(other.close)
+        with mock.patch.object(cswap, "LANE_WAIT", 0.2):
+            with self.assertRaises(cswap.CswapError):
+                with cswap.lane():
+                    self.fail("ran beside another cswap")
+
+    def test_every_run_goes_through_it(self):
+        os.environ["SMARTBAR_CSWAP_PYTHON"] = sys.executable
+        depths = []
+        done = subprocess.CompletedProcess([], 0, stdout="{}", stderr="")
+        with mock.patch.object(cswap.subprocess, "run", side_effect=lambda *a, **k:
+                               depths.append(cswap._lane_depth) or done):
+            cswap.fetch(fresh=True)
+            cswap.switch(2)
+            cswap.add()
+            cswap.prime_fresh()
+        self.assertEqual(len(depths), 4)
+        self.assertTrue(all(depths))
+
+    @unittest.skipIf(sys.platform == "win32", "no inherited locks there")
+    def test_a_cswap_that_outlives_the_app_keeps_the_lane(self):
+        ready = os.path.join(self.tmp.name, "ready")
+        child = f"import time; open({ready!r}, 'w').close(); time.sleep(1.5)"
+        app = subprocess.Popen(
+            [sys.executable, "-c",
+             "import sys; from smartbar.core import cswap; "
+             f"cswap._exec([sys.executable, '-c', {child!r}])"],
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        deadline = time.monotonic() + 30
+        while not os.path.exists(ready) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        app.kill()
+        app.wait()
+        self.assertIsNone(cswap.portable.lock(self.path))
+        while time.monotonic() < deadline:
+            free = cswap.portable.lock(self.path)
+            if free is not None:
+                free.close()
+                return
+            time.sleep(0.05)
+        self.fail("the lane never opened again")
+
+    def test_without_a_lock_file_the_app_still_works(self):
+        with mock.patch.object(cswap.portable, "lock",
+                               side_effect=OSError("no locks here")):
+            with cswap.lane():
+                pass
+
+
+class TestSwitchAndAdd(Env):
+    def test_switch_asks_for_json(self):
+        with mock.patch.object(cswap, "_run") as run:
+            cswap.switch(3)
+        run.assert_called_once_with(["switch", "3", "--json"])
+
+    def test_the_json_error_message_is_what_the_user_reads(self):
+        proc = subprocess.CompletedProcess(
+            [], 1, stderr="",
+            stdout='{"schemaVersion": 1, "error": {"message": "slot is busy"}}')
+        self.assertEqual(cswap._failure(proc), "slot is busy")
+
+    def test_a_refused_add_says_why_and_does_not_fall_back(self):
+        os.environ["SMARTBAR_CSWAP_PYTHON"] = sys.executable
+        code = "import sys; sys.stderr.write('not yours'); sys.exit(3)"
+        with mock.patch.object(cswap, "ADD_CODE", code), \
+                mock.patch.object(cswap, "_run") as run:
+            with self.assertRaisesRegex(cswap.CswapError, "not yours"):
+                cswap.add()
+        run.assert_not_called()
+
+    def test_add_uses_the_plain_command_when_the_engine_changed(self):
+        os.environ["SMARTBAR_CSWAP_PYTHON"] = sys.executable
+        with mock.patch.object(cswap, "ADD_CODE", "import sys; sys.exit(97)"), \
+                mock.patch.object(cswap, "_run") as run:
+            cswap.add()
+        run.assert_called_once_with(["add"])
+
+    def test_an_override_never_reaches_the_installed_engine(self):
+        installed = os.path.join(self.tmp.name, ".local", "share", "pipx",
+                                 "venvs", "claude-swap", "bin")
+        os.makedirs(installed)
+        write_script(installed, "python", "#!/bin/sh\n")
+        os.environ["SMARTBAR_CSWAP"] = write_script(
+            self.tmp.name, "mock-cswap", "#!/bin/sh\nexit 0\n")
+        self.assertIsNone(cswap.venv_python())
+
+
+class TestKeepLogin(unittest.TestCase):
+    """KEEP_CODE against a stand-in for claude_swap: whose token gets stored."""
+
+    def run_code(self, code, *, owner="u-a", stored="old", resync=False,
+                 changes=False, broken=None, stored_until=0):
+        import contextlib
+        import io
+        import json
+        import types
+        calls = []
+
+        class Switcher:
+            reads = 0
+
+            def _get_claude_config_path(self):
+                Switcher.reads += 1
+                if broken:
+                    raise broken
+                name = "u-b" if changes and Switcher.reads > 1 else "u-a"
+                body = json.dumps({"oauthAccount": {
+                    "accountUuid": name, "organizationUuid": "o"}})
+                return types.SimpleNamespace(read_text=lambda encoding: body)
+
+            def _read_credentials(self):
+                return "live"
+
+            def _get_current_account(self):
+                return "a@x.com", "o"
+
+            def _get_sequence_data(self):
+                return {"sequence": [1]}
+
+            def _find_account_slot(self, data, email, org):
+                return "1"
+
+            def _read_account_credentials(self, slot, email):
+                return stored
+
+            def accounts_snapshot(self, fetch):
+                calls.append("poll")
+
+            def add_account(self):
+                print("noise that must not reach the JSON")
+                calls.append("add")
+
+        if resync:
+            Switcher._resync_rotated_backup = (
+                lambda self, *args: calls.append(("resync", *args)))
+        oauth = types.ModuleType("claude_swap.oauth")
+        oauth.fetch_oauth_profile = lambda token: (
+            {"uuid": owner, "organizationUuid": "o"} if owner else None)
+        oauth.extract_access_token = lambda creds: creds
+        oauth.extract_oauth_data = lambda creds: {
+            "refreshToken": creds,
+            "expiresAt": 100 if creds == "live" else stored_until}
+        cli = types.ModuleType("claude_swap.cli")
+        cli.main = lambda: calls.append(" ".join(sys.argv[1:])) or print("{}")
+        switcher = types.ModuleType("claude_swap.switcher")
+        switcher.ClaudeAccountSwitcher = Switcher
+        package = types.ModuleType("claude_swap")
+        package.oauth, package.cli, package.switcher = oauth, cli, switcher
+        out, err, status = io.StringIO(), io.StringIO(), 0
+        with mock.patch.dict(sys.modules, {
+                "claude_swap": package, "claude_swap.oauth": oauth,
+                "claude_swap.cli": cli, "claude_swap.switcher": switcher}), \
+                mock.patch.object(sys, "argv", ["x"]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                exec(compile(cswap.KEEP_CODE + cswap.DUE_CODE + code,
+                             "<keep>", "exec"), {})
+            except SystemExit as exc:
+                status = exc.code
+        return calls, status, out.getvalue(), err.getvalue()
+
+    def test_a_rotated_token_is_stored_before_the_poll(self):
+        calls, _, out, _ = self.run_code(cswap.COMBINED_CODE)
+        self.assertEqual(calls, ["add", "poll", "list --json"])
+        self.assertEqual(out, "{}\n")
+
+    def test_an_account_the_server_refused_waits_for_its_plan(self):
+        import time
+        import types
+        now = time.time()
+
+        def due(**change):
+            row = {"email": "a@x.com", "lastGood": {"x": 1},
+                   "last429At": now - 600, "nextPollAt": now + 300, **change}
+            store = types.SimpleNamespace(
+                _read_rows=lambda: {"1": row, "9": {}})
+            switcher = types.SimpleNamespace(
+                _usage_store=store, _get_sequence_data=lambda: {
+                    "sequence": [1, 2],
+                    "accounts": {"1": {"email": "a@x.com"}}})
+            space = {}
+            exec(compile(cswap.DUE_CODE, "<due>", "exec"), space)
+            return space["due"](switcher)
+
+        self.assertEqual(due(), {"2"})
+        for case in ({"last429At": None}, {"last429At": now - 3700},
+                     {"nextPollAt": now - 1}, {"nextPollAt": None},
+                     {"nextPollAt": now + 9000}, {"lastGood": None},
+                     {"email": "other@x.com"}):
+            with self.subTest(case):
+                self.assertEqual(due(**case), {"1", "2"})
+
+    def test_a_token_that_did_not_change_asks_nobody(self):
+        calls, *_ = self.run_code(cswap.COMBINED_CODE, stored="live", owner=None)
+        self.assertEqual(calls, ["poll", "list --json"])
+
+    def test_another_accounts_token_is_never_stored(self):
+        for case in ({"owner": "u-b"}, {"owner": None}, {"changes": True}):
+            with self.subTest(case):
+                calls, *_ = self.run_code(cswap.COMBINED_CODE, **case)
+                self.assertEqual(calls, ["poll", "list --json"])
+                calls, status, _, err = self.run_code(cswap.ADD_CODE, **case)
+                self.assertEqual((calls, status), ([], 3))
+                self.assertTrue(err)
+
+    def test_an_engine_that_can_resync_does_it_itself(self):
+        calls, *_ = self.run_code(cswap.COMBINED_CODE, resync=True)
+        self.assertEqual(calls[0], ("resync", "1", "a@x.com", "o", "live"))
+        self.assertNotIn("add", calls)
+
+    def test_a_newer_stored_token_is_not_replaced(self):
+        for resync in (False, True):
+            calls, *_ = self.run_code(cswap.COMBINED_CODE, stored_until=200,
+                                      resync=resync)
+            self.assertEqual(calls, ["poll", "list --json"])
+
+    def test_only_a_changed_engine_allows_the_unchecked_add(self):
+        for broken, status in ((ValueError("half written"), 3),
+                               (OSError("busy"), 3), (AttributeError("x"), 97)):
+            with self.subTest(broken):
+                calls, code, *_ = self.run_code(cswap.ADD_CODE, broken=broken)
+                self.assertEqual((calls, code), ([], status))
+
+    def test_add_runs_once_the_owner_is_known(self):
+        calls, status, *_ = self.run_code(cswap.ADD_CODE)
+        self.assertEqual((calls, status), (["add"], 0))
 
 
 if __name__ == "__main__":

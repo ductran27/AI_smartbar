@@ -9,14 +9,13 @@ import SwiftUI
 struct AISmartbarApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     // Only the stores the menu-bar label can display are observed here: an
-    // App-level @StateObject re-runs the scene on publish, so PlanStatus and
-    // WarmupStatus stay plain non-observed references — PopoverView observes
-    // them itself.
+    // App-level @StateObject re-runs the scene on publish, so PlanStatus
+    // (owned by the store) and WarmupStatus stay plain non-observed
+    // references — PopoverView observes them itself.
     @StateObject private var store = UsageStore()
     @StateObject private var updates = UpdateStatus()
     @StateObject private var openai = OpenAIStatus()
     @StateObject private var agy = AgyStatus()
-    private let plans = PlanStatus()
     private let warmup = WarmupStatus()
 
     // Optional menu-bar text label — off by default (see AppOptionsMenu's
@@ -89,7 +88,7 @@ struct AISmartbarApp: App {
                 .environmentObject(store)
                 .environmentObject(updates)
                 .environmentObject(store.presence)
-                .environmentObject(plans)
+                .environmentObject(store.plans)
                 .environmentObject(openai)
                 .environmentObject(agy)
                 .environmentObject(warmup)

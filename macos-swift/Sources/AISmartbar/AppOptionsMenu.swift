@@ -50,6 +50,15 @@ struct AppOptionsMenu: View {
             }
             .disabled(updates.isChecking || updates.isUpdating)
 
+            if trackClaude && store.canSignIn {
+                Button {
+                    store.signIn()
+                } label: {
+                    Label("Add account", systemImage: "person.badge.plus")
+                }
+                .disabled(store.switchInFlight)
+            }
+
             Divider()
 
             Menu {
@@ -136,9 +145,10 @@ struct AppOptionsMenu: View {
                 Text(warmup.menuSummary)
                 Divider()
                 Toggle("Auto-warmup", isOn: Binding(
-                    get: { !warmup.paused },
+                    get: { warmup.scheduled && !warmup.paused },
                     set: { warmup.setPaused(!$0) }
                 ))
+                .disabled(!warmup.scheduled)
                 Picker("Quiet hours", selection: Binding(
                     get: { warmup.quiet },
                     set: { warmup.setQuiet($0) }
@@ -152,7 +162,9 @@ struct AppOptionsMenu: View {
                     }
                 }
                 .pickerStyle(.inline)
-                if trackAgy && !agy.envDisabled {
+                .disabled(!warmup.scheduled)
+                // Also without the tracker: the pings do not depend on it.
+                if !agy.envDisabled {
                     Divider()
                     Picker("Gemini warmup", selection: Binding(
                         get: { warmup.agyMode },

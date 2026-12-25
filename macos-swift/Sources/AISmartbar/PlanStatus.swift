@@ -14,6 +14,7 @@ final class PlanStatus: ObservableObject {
     static let refreshInterval: TimeInterval = 900
 
     private var timer: Timer?
+    private var lastLogins: [String]?
     private var trackingEnabled: Bool =
         TrackerPreference.isEnabled(TrackerPreference.trackClaudeKey)
 
@@ -44,6 +45,15 @@ final class PlanStatus: ObservableObject {
             timer = nil
             if !plans.isEmpty { plans = [:] }
         }
+    }
+
+    /// Read the badges again when a login was added, stored or made active.
+    func update(from snapshot: Snapshot) {
+        let logins = snapshot.accounts.map {
+            "\($0.number)|\($0.identity)|\($0.active)|\($0.status == "capturing")"
+        }
+        defer { lastLogins = logins }
+        if let lastLogins, lastLogins != logins { refresh() }
     }
 
     func refresh() {

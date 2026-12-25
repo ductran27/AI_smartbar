@@ -150,6 +150,69 @@ class TestResetSemantics(unittest.TestCase):
         self.assertIn(stash_ref, parked)
 
 
+@unittest.skipIf(shutil.which("git") is None, "git not installed")
+class TestRollbackKeepsWorkDoneDuringTheBuild(unittest.TestCase):
+    """restore() forces the checkout back; the build before it takes minutes."""
+
+    def setUp(self):
+        self.repo = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.repo, ignore_errors=True)
+        env = {"PATH": os.environ["PATH"], "HOME": self.repo,
+               "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t",
+               "GIT_AUTHOR_EMAIL": "t@localhost", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@localhost"}
+        for patcher in (mock.patch.object(update_git, "REPO_ROOT", self.repo),
+                        mock.patch.object(update_git, "env", lambda: env)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        update_git.git("init", "-q")
+        update_git.git("checkout", "-q", "-b", "main")
+        self.old = self.commit("old")
+        self.new = self.commit("new")
+        update_git.git("tag", "v2")      # what the update checked out
+
+    def path(self):
+        return os.path.join(self.repo, "file")
+
+    def write(self, text):
+        with open(self.path(), "w", encoding="utf-8") as handle:
+            handle.write(text)
+
+    def commit(self, text):
+        self.write(text)
+        update_git.git("add", "file")
+        update_git.git("commit", "-q", "-m", text)
+        return update_git.git("rev-parse", "HEAD")
+
+    def rescued(self):
+        return update_git.git("for-each-ref", "--format=%(refname)",
+                              update_git.RESCUE_PREFIX).split()
+
+    def restore(self):
+        update_git.restore(self.old, "main")
+        self.assertEqual(update_git.git("rev-parse", "HEAD"), self.old)
+
+    def test_an_edit_is_parked_and_the_log_says_how_to_get_it_back(self):
+        self.write("edited")
+        with self.assertLogs(update_git.log, "WARNING") as logs:
+            self.restore()
+        ref = next(r for r in self.rescued() if not r.endswith("-head"))
+        self.assertIn(f"git stash apply {ref}", logs.output[0])
+        self.assertEqual(update_git.git("show", f"{ref}:file"), "edited")
+
+    def test_a_commit_is_parked_too(self):
+        made = self.commit("mine")
+        with self.assertLogs(update_git.log, "WARNING") as logs:
+            self.restore()
+        ref, = self.rescued()
+        self.assertIn(f"git branch smartbar-recovered {ref}", logs.output[0])
+        self.assertEqual(update_git.git("rev-parse", ref), made)
+
+    def test_a_plain_rollback_leaves_no_ref_behind(self):
+        self.restore()
+        self.assertEqual(self.rescued(), [])
+
+
 class TestRunInstallerHardening(unittest.TestCase):
     def test_interval_env_is_dropped_so_config_env_wins(self):
         # The agent's baked SMARTBAR_UPDATE_INTERVAL is the PREVIOUS value;

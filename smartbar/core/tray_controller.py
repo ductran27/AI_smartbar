@@ -41,9 +41,12 @@ import time
 
 from smartbar import presence_client
 from smartbar.core import (
+    account_removal,
     agy,
     codex,
     cswap,
+    engine,
+    login_watch,
     model,
     plan,
     portable,
@@ -183,6 +186,7 @@ class TrayController:
         self.host = host
         self.alerts = AlertManager()
         self.recapture = RecapturePolicy()
+        self.login_watch = login_watch.LoginWatch()
         self.prefs = tray_prefs.normalize(prefs) if prefs is not None else tray_prefs.load()
         self.active_tab = "claude"
 
@@ -199,7 +203,25 @@ class TrayController:
                                   # safe when call_on_ui_thread is
                                   # synchronous-with-caller for every host,
                                   # which is not guaranteed (Windows is not)
+        self._fetching = 0        # generation of the fetch that is running
+        self._refetch = False     # another fetch was asked for meanwhile
         self.last_fetch_at = 0.0  # monotonic; guards menu-open refreshes
+
+        # OpenAI and Gemini are read by their own worker, so a slow probe
+        # never holds back the Claude cards. The epoch moves when a switch
+        # or a removal makes a reading that is under way wrong.
+        self._others = {"openai": [], "openai_forecast": None,
+                        "openai_error": "", "agy": [], "agy_error": ""}
+        self._others_running = False
+        self._others_fresh = False   # the user asked: read past the cache
+        self._others_epoch = 0
+
+        self._left_behind = ""       # the login a switch was refused for
+        self.action_running = False  # a switch or a removal is under way
+        self.shown_provider = "claude"  # whose usage the icon shows
+        self.capture_error = ""      # why the current login is not stored
+        self.engine_notice = ""      # set while claude-swap is too old
+        self.engine_updating = False
 
         self.presence_started = False  # first beat waits for the first fetch
 
@@ -277,6 +299,7 @@ class TrayController:
         else:
             states = model.pill_states(claude_acct) if claude_acct else []
 
+        self.shown_provider = provider
         entries = []
         if "claude" in enabled and (provider == "claude" or claude_acct is not None):
             entries.append(("claude", "Claude", model.title_line(claude_acct)))
@@ -289,8 +312,18 @@ class TrayController:
 
     def _repaint_status_bar(self) -> None:
         states, title = self._status_presentation(self.snapshot)
+        if self.failures >= 3 and self.shown_provider == "claude":
+            states = []
+            title = f"AI smartbar — cswap error: {self.last_error[:80]}"
         self.host.set_icon(states, bool(self.update_pending))
         self.host.set_title(title)
+
+    def _paint(self) -> None:
+        """UI thread: icon, title, menu and an open panel, from the snapshot."""
+        self._repaint_status_bar()
+        self.host.rebuild_menu()
+        if self.host.has_panel and self.host.panel_visible():
+            self.host.refresh_panel()
 
     def set_tracker_enabled(self, provider: str, enabled: bool) -> bool:
         if provider not in tray_prefs.PROVIDERS:
@@ -306,23 +339,28 @@ class TrayController:
                 self.snapshot.openai = []
             elif provider == "agy":
                 self.snapshot.agy = []
-        self._repaint_status_bar()
-        self.host.rebuild_menu()
-        if self.host.has_panel and self.host.panel_visible():
-            self.host.refresh_panel()
+        with self._generation_lock:     # what is being read now is wrong
+            if provider == "claude":
+                self.generation += 1
+                self.refreshing = False
+            else:
+                self._others = {**self._others, provider: []}
+                self._others_epoch += 1
+        self.host.call_on_ui_thread(self._paint)
         if enabled:
+            if provider == "claude":
+                self.login_watch.poll()     # not watched while it was off
             self._start_fetch()
         return True
 
     def set_status_provider(self, selection: str) -> None:
         self.prefs = tray_prefs.save({**self.prefs, "statusProvider": selection})
-        self._repaint_status_bar()
-        self.host.rebuild_menu()
+        # The menus of some hosts call this from their own thread.
+        self.host.call_on_ui_thread(self._paint)
 
     def set_agy_scope(self, scope: str) -> None:
         self.prefs = tray_prefs.save({**self.prefs, "agyScope": scope})
-        self._repaint_status_bar()
-        self.host.rebuild_menu()
+        self.host.call_on_ui_thread(self._paint)
 
     def set_active_tab(self, tab: str) -> None:
         self.active_tab = tab or "claude"
@@ -366,34 +404,45 @@ class TrayController:
     # --- the fetch/apply cycle -------------------------------------------
 
     def _start_fetch(self) -> None:
-        """Bump the generation, spawn the worker. Safe to call from ANY
-        thread: everything below the lock is a plain attribute write plus
-        Thread.start() — mirrors windows/tray.py's own justification for
-        calling this straight from a worker thread (the end of a switch's
-        or a recapture's run()) with no marshal. The lock scopes strictly
-        to the increment-and-capture, per this class's own risk note on
-        self.generation above."""
+        """Fetch now, or once more after the fetch that is running.
+
+        Safe to call from ANY thread: everything under the lock is a plain
+        attribute write, then Thread.start(). A running fetch that a switch
+        or a removal has made wrong (they move `generation`) does not count
+        as running, and while one of those is under way nothing starts: it
+        fetches when it ends."""
+        self._start_others()
         with self._generation_lock:
+            if self.action_running:
+                return
+            if self.refreshing and self._fetching == self.generation:
+                self._refetch = True
+                return
             self.generation += 1
-            generation = self.generation
+            self._fetching = generation = self.generation
+            self._refetch = False
+            self.refreshing = True
         self.last_fetch_at = time.monotonic()
-        self.refreshing = True
         threading.Thread(target=self._fetch, args=(generation,),
                          daemon=True).start()
+
+    def _fetch_ended(self) -> None:
+        """UI thread: the running fetch has been shown."""
+        with self._generation_lock:
+            self.refreshing = False
+            again, self._refetch = self._refetch, False
+        if again:
+            self._start_fetch()
 
     def _tick(self) -> bool:
         """One recurring-poll firing. Return value is GLib's "repeat me"
         convention; hosts that reschedule themselves (Windows' root.after,
         macOS's rumps.Timer) simply ignore it."""
         try:
-            # A fetch still in flight means a new one would only supersede
-            # it: every tick bumped the generation, so a fetch slower than
-            # the poll interval ALWAYS landed stale — the snapshot never
-            # advanced, `refreshing` stuck True, and cswap workers piled
-            # up. (Swift's refresh() has the same guard.)
-            if self.refreshing:
-                return True
-            self._start_fetch()
+            # A fetch that is slower than the interval needs no other one
+            # queued behind it. (Swift's refresh() has the same guard.)
+            if not self.refreshing:
+                self._start_fetch()
         except Exception:
             # A raising tick callback silently cancels a GLib timer for the
             # life of the process — polling must survive one bad tick.
@@ -404,12 +453,14 @@ class TrayController:
         """Worker thread: does the I/O, touches nothing on `self.host`
         directly — every outcome is handed to the UI thread instead."""
         if not self.tracker_enabled("claude"):
-            snap = model.Snapshot(accounts=[])
-            self._decorate(snap)
-            self.host.call_on_ui_thread(self._apply_snapshot, snap, generation)
+            self.host.call_on_ui_thread(
+                self._apply_snapshot, model.Snapshot(accounts=[]), generation)
             return
         try:
-            snap = cswap.fetch(fresh=True)
+            with cswap.lane():
+                if generation < self.generation:
+                    return   # a newer fetch is waiting behind this one
+                snap = cswap.fetch(fresh=True)
         except cswap.CswapError as exc:
             log.warning("fetch failed: %s", exc)
             self.host.call_on_ui_thread(self._apply_error, str(exc), generation)
@@ -424,33 +475,81 @@ class TrayController:
             self.host.call_on_ui_thread(
                 self._apply_error, f"{type(exc).__name__}: {exc}", generation)
             return
-        self._decorate(snap)
+        try:
+            presence.apply_counts(snap, presence_client.counts())
+            plan.apply_plans(snap, plan.plans_by_account())
+            self.engine_notice = engine.notice()
+        except Exception:
+            log.exception("could not add device counts or plans")
         self.host.call_on_ui_thread(self._apply_snapshot, snap, generation)
 
-    def _decorate(self, snap) -> None:
-        """Stamp device counts and plan badges onto the accounts (the menu
-        rows and the panel name accounts through model.account_label) and
-        read the ChatGPT/AGY accounts onto the snapshot's separate lists. All
-        I/O runs on the fetch worker; AGY is TTL-cached so routine 60s ticks
-        do not re-run `agy usage` every minute. A failure here must never
-        cost the Claude rows: logged and skipped."""
+    def refresh_now(self) -> None:
+        """The user pressed Refresh: Gemini is read again too, not served
+        from its cache."""
+        self._others_fresh = True
+        self._start_fetch()
+
+    def _start_others(self) -> None:
+        """Read the OpenAI and Gemini accounts on their own worker."""
+        with self._generation_lock:
+            if self._others_running:
+                return
+            self._others_running = True
+            fresh, self._others_fresh = self._others_fresh, False
+            epoch = self._others_epoch
+        threading.Thread(target=self._fetch_others, args=(epoch, fresh),
+                         daemon=True).start()
+
+    def _fetch_others(self, epoch: int, fresh: bool = False) -> None:
+        """Worker thread. A provider that cannot be read keeps its last
+        accounts. Both keep an answer for a while, so routine ticks do not
+        ask again; `fresh` does."""
+        found = dict(self._others)
         try:
-            if self.tracker_enabled("claude"):
-                presence.apply_counts(snap, presence_client.counts())
-                plan.apply_plans(snap, plan.plans_by_account())
-            snap.openai = codex.accounts() if self.tracker_enabled("openai") else []
-            snap.openai_forecast = reset_forecast.current() if snap.openai else None
-        except Exception:
-            log.exception("could not add device counts, plans or ChatGPT accounts")
+            on = self.tracker_enabled("openai")
+            found["openai"] = codex.accounts(fresh=fresh) if on else []
+            found["openai_forecast"] = (reset_forecast.current()
+                                        if found["openai"] else None)
+            found["openai_error"] = ""
+        except Exception as exc:
+            found["openai_error"] = str(exc) or type(exc).__name__
+            log.exception("could not read the ChatGPT accounts")
         try:
-            if self.tracker_enabled("agy"):
-                snap.agy = agy.accounts()
-                snap.agy_error = agy.last_error()
-            else:
-                snap.agy = []
-                snap.agy_error = ""
-        except Exception:
-            log.exception("could not add AGY accounts")
+            on = self.tracker_enabled("agy")
+            found["agy"] = agy.accounts(fresh=fresh) if on else []
+            found["agy_error"] = agy.last_error() if on else ""
+        except Exception as exc:
+            found["agy_error"] = str(exc) or type(exc).__name__
+            log.exception("could not read the AGY accounts")
+        self.host.call_on_ui_thread(self._apply_others, found, epoch)
+
+    def _apply_others(self, found: dict, epoch: int) -> None:
+        """UI thread."""
+        with self._generation_lock:
+            self._others_running = False
+            stale = epoch != self._others_epoch
+            again = self._others_fresh      # asked for while this one ran
+        if stale:
+            self._start_others()
+            return
+        self._others = found
+        if self.snapshot is None:
+            if not (found["openai"] or found["agy"]):
+                return      # nothing to show yet: keep the loading state
+            self.snapshot = model.Snapshot(accounts=[])
+        self._add_others(self.snapshot)
+        self._paint()
+        self._notify_alerts(self.snapshot)
+        if again:
+            self._start_others()
+
+    def _add_others(self, snap) -> None:
+        for name, value in self._others.items():
+            setattr(snap, name, value)
+
+    def _notify_alerts(self, snap) -> None:
+        for alert in self.alerts.check(snap):
+            self.host.notify(alert)
 
     def _apply_snapshot(self, snap, generation: int) -> None:
         """Runs on the UI thread — reached only via host.call_on_ui_thread
@@ -458,53 +557,53 @@ class TrayController:
 
         Order: generation guard -> counters reset -> snapshot swap (already
         decorated by _fetch) -> first-snapshot presence beat -> schema-
-        warning log -> update_pending -> set_icon -> set_title ->
-        rebuild_menu -> panel refresh (if any) -> alerts -> recapture.
+        warning log -> recapture -> update_pending -> set_icon -> set_title
+        -> rebuild_menu -> panel refresh (if any) -> alerts. Recapture comes
+        before the painting because it marks the account it is storing.
         """
         if generation != self.generation:
             return  # superseded (e.g. a pre-switch fetch landing late)
-        self.refreshing = False
+        try:
+            self._show_snapshot(snap)
+        finally:
+            self._fetch_ended()     # a failed repaint must not end the polling
+
+    def _show_snapshot(self, snap) -> None:
         self.failures = 0
         self.last_error = ""
+        self._add_others(snap)
+        model.keep_last_good(snap, self.snapshot)
         self.snapshot = snap
-        if not self.presence_started:
-            # First real snapshot: announce this device now rather than
-            # after a whole interval, and do it with accounts already in
-            # hand so the beat costs no cswap call.
-            self.presence_started = True
-            presence_client.beat(snap)
-        if snap.schema_warning:
-            log.warning("%s", snap.schema_warning)
+        if self.tracker_enabled("claude"):
+            if not self.presence_started:
+                # First real snapshot: announce this device now rather than
+                # after a whole interval, and do it with accounts already in
+                # hand so the beat costs no cswap call.
+                self.presence_started = True
+                presence_client.beat(snap)
+            if snap.schema_warning:
+                log.warning("%s", snap.schema_warning)
+            self._maybe_recapture(snap)
         # Cheap local file read; keeps the badge and the menu row in step
         # with whatever the update agent last decided.
         self._pending_update()
-        states, title = self._status_presentation(snap)
-        self.host.set_icon(states, bool(self.update_pending))
-        self.host.set_title(title)
-        self.host.rebuild_menu()
-        if self.host.has_panel and self.host.panel_visible():
-            self.host.refresh_panel()
-        for alert in self.alerts.check(snap):
-            self.host.notify(alert)
-        self._maybe_recapture(snap)
+        self._paint()
+        self._notify_alerts(snap)
 
     def _apply_error(self, message: str, generation: int) -> None:
         """Runs on the UI thread — see _apply_snapshot's docstring."""
         if generation != self.generation:
             return  # superseded
-        self.refreshing = False
         self.failures += 1
         self.last_error = message
         # A broken cswap must not hide a WAITING update: the 6-hourly agent
         # writes releases into the state file regardless, and the badge/row
         # only appeared on a successful fetch before this.
-        self._pending_update()
-        if self.failures >= 3:
-            self.host.set_icon([], bool(self.update_pending))
-            self.host.set_title(f"AI smartbar — cswap error: {message[:80]}")
-        self.host.rebuild_menu()
-        if self.host.has_panel and self.host.panel_visible():
-            self.host.refresh_panel()
+        try:
+            self._pending_update()
+            self._paint()
+        finally:
+            self._fetch_ended()
 
     def _maybe_recapture(self, snap) -> None:
         # `cswap add` keeps stored credentials alive: it registers an
@@ -512,44 +611,57 @@ class TrayController:
         # (relogin_required). The policy paces both (and says why there is
         # no routine re-capture); SMARTBAR_AUTO_ADD/SMARTBAR_RECAPTURE=off
         # disable them.
-        action = self.recapture.action(snap, time.monotonic())
+        if self.action_running:
+            return      # the live login is about to change
+        login = self.login_watch.login
+        action = self.recapture.action(snap, time.monotonic(), login)
         if action is None:
+            reason = self.recapture.idle_reason(snap, login)
+            if reason or not (model.needs_registration(snap)
+                              or model.needs_recapture(snap)):
+                self.capture_error = reason
             return
+        if self.recapture.attempt == 1:
+            # Only the first try: a login that keeps failing must say so.
+            model.mark_capturing(snap, login)
 
         def run():
-            try:
-                cswap.add()
-            except cswap.CswapError as exc:
-                log.info("cswap add (%s) skipped: %s", action, exc)
-                return
-            log.info("cswap add ran (%s): current login re-captured", action)
-            self._start_fetch()  # registration/heal changes what we show
+            self._capture(action)
+            self._start_fetch()  # either way, what we show has changed
         threading.Thread(target=run, daemon=True).start()
+
+    def _capture(self, action: str) -> None:
+        """Worker thread: store the current login."""
+        try:
+            cswap.add()
+            self.capture_error = ""
+            log.info("cswap add ran (%s): current login stored", action)
+        except cswap.CswapError as exc:
+            self.capture_error = str(exc)
+            log.info("cswap add (%s) skipped: %s", action, exc)
+
+    def check_login(self) -> bool:
+        """One look at the Claude login, on the UI thread: a new one is
+        fetched as soon as it has settled. Hosts run this from their own
+        timer every login_watch.WATCH_SECONDS; True is GLib's "repeat me"."""
+        try:
+            if self.tracker_enabled("claude") and self.login_watch.poll():
+                log.info("a new Claude login was found; refetching")
+                self.host.schedule(login_watch.SETTLE_SECONDS,
+                                   self._start_fetch)
+        except Exception:
+            log.exception("login check failed")
+        return True
 
     # --- switch / remove worker-thread tail -------------------------------
 
     def on_switch(self, number: int, flip_active) -> None:
-        """Optimistic ACTIVE flip plus the switch's worker-thread tail. The
-        tail (cswap switch, error hand-off, refetch) is shared; the flip's
-        repaint is host-specific (pystray dispatches account-row clicks on
-        its own worker thread, GTK on the UI thread), so it is supplied as
-        `flip_active(number)` and always routed through
-        host.call_on_ui_thread, which is required (see TrayHost.
-        call_on_ui_thread's docstring) to work whether or not the caller
-        is already on the UI thread.
+        """Switch to a slot: the host's optimistic flip now, `cswap switch`
+        on a worker, then a refetch (see _act).
 
-        flip_active is REPAINT-ONLY: the generation bump that makes a
-        pre-switch fetch get dropped is done here, under the controller's
-        own lock, so that no host can forget it or guard it differently.
-        See the comment on that bump below for the race this closed.
-
-        The switch_blocked re-check that only windows/tray.py's
-        _begin_switch used to perform is promoted here for every host — a
-        strictly safer superset, since a caller that reaches this point
-        without the menu's own disabled-row protection (a popover card
-        click, say) must not be allowed to try switching to a dead
-        credential.
-        """
+        The blocked check is made here for every host, because a caller
+        without the menu's disabled rows (a card click, say) must not switch
+        to a dead credential either."""
         account = None
         if self.snapshot is not None:
             account = next((a for a in self.snapshot.accounts
@@ -559,53 +671,46 @@ class TrayController:
                 self._set_action_error,
                 f"Cannot switch: {model.state_text(account)}")
             return
-        self.action_error = ""
-        # The generation bump lives HERE, not inside the host's flip_active.
-        # It is controller state guarded by a controller-private lock, and
-        # leaving it to each host reproduced exactly the drift this module
-        # exists to prevent: linux/tray.py bumped it with a bare `+=`,
-        # windows/tray.py bumped it under _generation_lock, macos/menubar.py
-        # never bumped it at all. The unguarded one was a real race, because
-        # flip_active is marshalled and GLib.idle_add ALWAYS defers: the flip
-        # could land on the GTK main loop while the worker below was already
-        # inside _start_fetch's own locked increment, so one of the two
-        # updates was lost -- and a lost update lets a stale pre-switch fetch
-        # match self.generation again and overwrite the fresh post-switch
-        # snapshot. Bumping synchronously here, before any thread exists to
-        # race it, also restores the ordering this had before the extraction.
-        with self._generation_lock:
-            self.generation += 1
-        self.host.call_on_ui_thread(flip_active, number)
+        active = self.snapshot and self.snapshot.active_account
+        unsaved = bool(active) and (model.switch_blocked(active)
+                                    or active.status == "capturing")
 
-        def run():
-            try:
+        def switch():
+            with cswap.lane():
+                self._save_login_first(unsaved)
                 cswap.switch(number)
-            except Exception as exc:      # any failure must reach the user
-                log.exception("switch failed")
-                self.host.call_on_ui_thread(
-                    self._set_action_error, f"Switch failed: {exc}")
-            self._start_fetch()
-        threading.Thread(target=run, daemon=True).start()
+        self._act("Switch", switch, lambda: flip_active(number))
+
+    def _save_login_first(self, unsaved: bool) -> None:
+        """Worker thread: store the login that a switch would leave behind.
+
+        One without a slot would be lost, so the first switch away from it
+        is refused when it cannot be stored; the next one goes ahead."""
+        login = login_watch.current()
+        slots = self.snapshot.accounts if self.snapshot is not None else None
+        new = bool(slots is not None and login and login.key) and not any(
+            a.number > 0 and a.email == login.email
+            and (a.org_uuid == login.org_uuid
+                 or not (a.org_uuid and login.org_uuid)) for a in slots)
+        if os.environ.get("SMARTBAR_AUTO_ADD") == "off":
+            if new:
+                self.capture_error = "automatic adding is off"
+        elif new or unsaved:
+            self._capture("before a switch")
+        if new and self.capture_error and self._left_behind != login.key:
+            self._left_behind = login.key
+            raise cswap.CswapError(
+                f"this login is not saved ({self.capture_error}). "
+                "Switch again to leave it")
 
     def on_switch_agy(self, email: str, flip_active) -> None:
         """Optimistic ACTIVE flip for a switchable Gemini/agy card, followed by
         `agy.switch_account(email)` on a worker thread and a fresh fetch."""
-        self.action_error = ""
-        with self._generation_lock:
-            self.generation += 1
-        self.host.call_on_ui_thread(flip_active, email)
-
-        def run():
-            try:
-                ok, err = agy.switch_account(email)
-            except Exception as exc:
-                log.exception("agy switch failed")
-                ok, err = False, str(exc)
+        def switch():
+            ok, error = agy.switch_account(email)
             if not ok:
-                self.host.call_on_ui_thread(
-                    self._set_action_error, f"Switch failed: {err}")
-            self._start_fetch()
-        threading.Thread(target=run, daemon=True).start()
+                raise ValueError(error)
+        self._act("Switch", switch, lambda: flip_active(email))
 
     def on_remove(self, token: str) -> None:
         """Confirmed removal ("<provider>:<id>"): drop the card now, remove
@@ -619,38 +724,91 @@ class TrayController:
         callers clear it themselves before/after calling this.
         """
         provider, _, ident = token.partition(":")
-        self.action_error = ""
-        # Same synchronous bump as on_switch, same reason: an in-flight
-        # pre-remove fetch otherwise lands with a matching generation and
-        # resurrects the removed card (with a live Make Active button)
-        # until the removal worker's own refetch drops it again. The Swift
-        # twin (UsageStore.removeAccount) already did this.
-        with self._generation_lock:
-            self.generation += 1
-        if self.snapshot is not None:
+
+        def remove():
+            ok, error = account_removal.remove(token)
+            if not ok:
+                raise ValueError(error)
+
+        def drop_card():
+            snap = self.snapshot
+            if snap is None:
+                return
             if provider == "claude":
-                self.snapshot.accounts = [
-                    a for a in self.snapshot.accounts
-                    if str(a.number) != ident]
-            elif provider == "agy":
-                self.snapshot.agy = [
-                    a for a in self.snapshot.agy if a.email != ident]
-            else:
-                self.snapshot.openai = [
-                    a for a in self.snapshot.openai if a.email != ident]
+                snap.accounts = [a for a in snap.accounts
+                                 if str(a.number) != ident]
+            elif provider in ("openai", "agy"):
+                kept = [a for a in getattr(snap, provider) if a.email != ident]
+                setattr(snap, provider, kept)
+                self._others = {**self._others, provider: kept}
+        self._act("Remove", remove, None, before=drop_card)
+
+    def _act(self, what: str, work, flip, before=None) -> None:
+        """Run a switch or a removal on a worker, one at a time.
+
+        `flip` is the host's optimistic repaint. It is REPAINT-ONLY and
+        always goes through host.call_on_ui_thread, because pystray calls
+        this from its own menu thread. The generation moves HERE, under the
+        controller's lock and before any thread exists, so that no host can
+        forget it: a fetch from before the action must not repaint after it.
+        """
+        with self._generation_lock:
+            if self.action_running:
+                return      # two at once could leave either account active
+            self.action_running = True
+            self.generation += 1
+            self._others_epoch += 1
+        self.action_error = ""
+        if before is not None:
+            before()
+        shown = self._active_flags()
+        if flip is not None:
+            self.host.call_on_ui_thread(flip)
 
         def run():
             try:
-                if provider == "claude":
-                    cswap.remove_account(int(ident))
-                elif provider == "agy":
-                    agy.remove_account(ident)
-                else:
-                    codex.remove_account(ident)
+                work()
             except Exception as exc:      # any failure must reach the user
-                log.exception("remove failed")
+                log.exception("%s failed", what.lower())
+                if not isinstance(exc, cswap.CswapTimeout):
+                    self.host.call_on_ui_thread(self._restore_active, shown)
                 self.host.call_on_ui_thread(
-                    self._set_action_error, f"Remove failed: {exc}")
+                    self._set_action_error, f"{what} failed: {exc}")
+            with self._generation_lock:
+                # What was read while this ran may be from before it.
+                self._others_epoch += 1
+                self.action_running = False
+            self._start_fetch()
+        threading.Thread(target=run, daemon=True).start()
+
+    def _active_flags(self) -> list:
+        snap = self.snapshot
+        if snap is None:
+            return []
+        return [(account, account.active)
+                for account in [*snap.accounts, *snap.agy]]
+
+    def _restore_active(self, shown: list) -> None:
+        """UI thread: take back the flip of a switch that failed. The next
+        fetch would do it too, unless cswap itself is what is broken."""
+        for account, active in shown:
+            account.active = active
+        self._paint()
+
+    def update_engine(self) -> None:
+        """Install the claude-swap release this app needs."""
+        if self.engine_updating:
+            return
+        self.engine_updating = True
+        self._paint()
+
+        def run():
+            ok, message = engine.upgrade()
+            log.info("claude-swap update: %s", message)
+            self.engine_updating = False
+            self.engine_notice = engine.notice()
+            self.host.call_on_ui_thread(
+                self.host.notify, Alert("AI smartbar", message))
             self._start_fetch()
         threading.Thread(target=run, daemon=True).start()
 
@@ -729,8 +887,7 @@ class TrayController:
                              urgency="normal")
             # Repaint: the update-pending badge is driven by update_pending,
             # so a check that just found a release has to make it appear.
-            states, _ = self._status_presentation(self.snapshot)
-            self.host.set_icon(states, bool(self.update_pending))
+            self._repaint_status_bar()
             self.host.rebuild_menu()
         except Exception:
             log.exception("host repaint after the update check failed")

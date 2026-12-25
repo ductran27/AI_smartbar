@@ -43,7 +43,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from smartbar.core import model
+from smartbar.core import login_watch, model
 from smartbar.core import tray_controller as tc
 from tests.support import stubs
 
@@ -160,6 +160,12 @@ class ControllerTestCase(unittest.TestCase):
             mock.patch.object(tc.plan, "plans_by_account", return_value={}))
         self._patches.enter_context(
             mock.patch.object(tc.codex, "accounts", return_value=[]))
+        self._patches.enter_context(
+            mock.patch.object(tc.agy, "accounts", return_value=[]))
+        self._patches.enter_context(
+            mock.patch.object(tc.agy, "last_error", return_value=""))
+        self.current_login = self._patches.enter_context(
+            mock.patch.object(tc.login_watch, "current", return_value=None))
         self.thread_cls = self._patches.enter_context(
             mock.patch.object(tc.threading, "Thread"))
 
@@ -167,7 +173,7 @@ class ControllerTestCase(unittest.TestCase):
         """threading.Thread(target=run, ...) was called once; invoke that
         `run` synchronously, as if it were the worker thread."""
         _args, kwargs = self.thread_cls.call_args
-        kwargs["target"]()
+        kwargs["target"](*kwargs.get("args", ()))
 
 
 # --- import hygiene ------------------------------------------------------
@@ -222,14 +228,23 @@ class TestGenerationGuard(ControllerTestCase):
         self.controller.generation = 5
         self.controller._apply_error("first", 5)
         self.controller._apply_error("second", 5)
-        self.assertEqual(self.host.icon_calls, [], "not yet at the 3-failure "
-                        "threshold")
+        self.assertNotIn("second", self.host.title_calls[-1], "not yet at the "
+                         "3-failure threshold")
         self.controller._apply_error("third", 5)
         self.assertEqual(self.controller.failures, 3)
-        self.assertEqual(len(self.host.icon_calls), 1)
+        self.assertEqual(self.host.icon_calls[-1][0], [])
         self.assertIn("third", self.host.title_calls[-1])
         # rebuild_menu runs on every failed apply, not only past threshold.
         self.assertEqual(self.host.rebuild_calls, 3)
+
+    def test_a_claude_error_does_not_blank_another_providers_icon(self):
+        self.controller.prefs["statusProvider"] = "openai"
+        snap = _snapshot()
+        snap.openai = [_account(0, "o@x.com", active=True)]
+        self.controller.snapshot = snap
+        for _ in range(4):
+            self.controller._apply_error("no cswap", 0)
+        self.assertNotIn("no cswap", self.host.title_calls[-1])
 
     def test_apply_snapshot_clears_a_prior_failure_streak(self):
         self.controller.failures = 2
@@ -431,10 +446,66 @@ class TestRecaptureIntegration(ControllerTestCase):
                                side_effect=tc.cswap.CswapError("busy")):
             self.controller._maybe_recapture(_snapshot())
             self.run_last_worker()   # must not raise
-        self.assertEqual(self.controller.generation, 0)
+        self.assertEqual(self.controller.generation, 1,
+                         "the card says it is loading: only a refetch can "
+                         "replace that with the truth")
+
+    def test_the_account_being_stored_says_so_instead_of_asking_again(self):
+        dead = _account(16, "d@x.com", status="relogin_required")
+        dead.active, dead.ok, dead.metrics = True, False, []
+        self.controller._maybe_recapture(_snapshot(dead))
+        self.assertEqual(model.state_text(dead), "Signed in. Loading usage…")
+        self.assertFalse(model.switch_blocked(dead))
+
+    def test_a_login_without_a_slot_gets_a_card_at_once(self):
+        self.controller.login_watch.login = login_watch.Login(
+            "k", "new@x.com", "org")
+        snap = _snapshot()
+        self.controller._maybe_recapture(snap)
+        card = snap.active_account
+        self.assertEqual((card.email, card.org_uuid, card.status),
+                         ("new@x.com", "org", "capturing"))
+
+
+class TestLoginWatch(ControllerTestCase):
+    def test_a_new_login_refetches_after_it_settles(self):
+        with mock.patch.object(self.controller.login_watch, "poll",
+                               return_value=True):
+            self.assertTrue(self.controller.check_login())
+        self.assertEqual(
+            [(s, cb) for s, cb, _args in self.host.scheduled],
+            [(login_watch.SETTLE_SECONDS, self.controller._start_fetch)])
+
+    def test_the_timer_survives_quiet_and_failing_looks(self):
+        for poll in (mock.Mock(return_value=False),
+                     mock.Mock(side_effect=RuntimeError("x"))):
+            with mock.patch.object(self.controller.login_watch, "poll", poll):
+                self.assertTrue(self.controller.check_login())
+            self.assertEqual(self.host.scheduled, [])
+
+    def test_a_superseded_fetch_never_runs_cswap(self):
+        self.controller.generation = 5
+        with mock.patch.object(tc.cswap, "fetch") as fetch:
+            self.controller._fetch(4)
+        fetch.assert_not_called()
 
 
 # --- on_switch ---------------------------------------------------------
+
+class TestPollingSurvivesAFailedRepaint(ControllerTestCase):
+    """`refreshing` left set stops every later poll."""
+
+    def test_after_a_snapshot_and_after_an_error(self):
+        for apply, value in ((self.controller._apply_snapshot, _snapshot()),
+                             (self.controller._apply_error, "broken")):
+            with self.subTest(value), \
+                    mock.patch.object(self.host, "set_icon",
+                                      side_effect=OSError("no tray")):
+                self.controller.refreshing = True
+                with self.assertRaises(OSError):
+                    apply(value, self.controller.generation)
+                self.assertFalse(self.controller.refreshing)
+
 
 class TestOnSwitch(ControllerTestCase):
     def test_a_blocked_account_sets_action_error_and_never_flips(self):
@@ -532,6 +603,100 @@ class TestOnSwitch(ControllerTestCase):
         self.assertEqual(self.controller.generation, 2, "_start_fetch must "
                         "still run even after a switch failure")
 
+    def flip(self, number):
+        for account in self.controller.snapshot.accounts:
+            account.active = account.number == number
+
+    def failed_switch(self, error):
+        self.controller.snapshot = _snapshot(
+            _account(1, "a@x.com", active=True), _account(2, "b@x.com"))
+        with mock.patch.object(tc.cswap, "switch", side_effect=error):
+            self.controller.on_switch(2, self.flip)
+            self.run_last_worker()
+            self.host.drain()
+        return self.controller.snapshot.active_account.number
+
+    def test_a_failed_switch_gives_the_active_mark_back(self):
+        self.assertEqual(self.failed_switch(tc.cswap.CswapError("in use")), 1)
+
+    def test_after_a_timeout_only_the_refetch_knows(self):
+        self.assertEqual(self.failed_switch(tc.cswap.CswapTimeout("slow")), 2)
+
+    def test_a_second_switch_waits_for_the_first_to_end(self):
+        self.controller.on_switch(2, mock.Mock())
+        self.controller.on_switch(3, mock.Mock())
+        self.controller.on_remove("claude:4")
+        self.thread_cls.assert_called_once()
+
+    def test_a_login_that_is_not_stored_yet_is_stored_before_the_switch(self):
+        self.controller.snapshot = _snapshot(
+            _account(1, "a@x.com", active=True, status="relogin_required"),
+            _account(2, "b@x.com"))
+        calls = []
+        with mock.patch.object(tc.cswap, "add",
+                               side_effect=lambda: calls.append("add")), \
+                mock.patch.object(tc.cswap, "switch",
+                                  side_effect=lambda n: calls.append(n)):
+            self.controller.on_switch(2, mock.Mock())
+            self.run_last_worker()
+        self.assertEqual(calls, ["add", 2])
+
+    def switch_away_from(self, login, *, add=None, environ=None):
+        """Click slot 2 while `login` is in place; what cswap was asked."""
+        self.current_login.return_value = login
+        self.controller.snapshot = _snapshot(
+            _account(1, "a@x.com", active=True), _account(2, "b@x.com"))
+        calls = []
+
+        def store():
+            calls.append("add")
+            if add:
+                raise add
+        with mock.patch.object(tc.cswap, "add", side_effect=store), \
+                mock.patch.object(tc.cswap, "switch",
+                                  side_effect=lambda n: calls.append(n)), \
+                mock.patch.dict(tc.os.environ, environ or {}):
+            self.controller.on_switch(2, mock.Mock())
+            self.run_last_worker()
+            self.host.drain()
+        return calls
+
+    def test_a_login_without_a_slot_is_stored_before_the_switch(self):
+        new = login_watch.Login("k", "new@x.com", "org")
+        self.assertEqual(self.switch_away_from(new), ["add", 2])
+
+    def test_a_login_that_has_its_slot_is_not_stored_again(self):
+        for login in (None, login_watch.Login(),
+                      login_watch.Login("k", "a@x.com", "org")):
+            with self.subTest(login):
+                self.assertEqual(self.switch_away_from(login), [2])
+
+    def test_a_login_that_cannot_be_stored_is_left_only_at_the_second_try(self):
+        new = login_watch.Login("k", "new@x.com", "org")
+        offline = tc.cswap.CswapError("offline")
+        self.assertEqual(self.switch_away_from(new, add=offline), ["add"])
+        self.assertIn("not saved (offline)", self.controller.action_error)
+        self.assertEqual(self.controller.snapshot.active_account.number, 1)
+        self.assertEqual(self.switch_away_from(new, add=offline), ["add", 2])
+        other = login_watch.Login("k2", "other@x.com", "org")
+        self.assertEqual(self.switch_away_from(other, add=offline), ["add"])
+
+    def test_with_automatic_adding_off_the_switch_only_warns(self):
+        new = login_watch.Login("k", "new@x.com", "org")
+        off = {"SMARTBAR_AUTO_ADD": "off"}
+        self.assertEqual(self.switch_away_from(new, environ=off), [])
+        self.assertIn("not saved", self.controller.action_error)
+        self.assertEqual(self.switch_away_from(new, environ=off), [2])
+
+    def test_what_was_read_during_an_action_is_dropped(self):
+        epochs = []
+        with mock.patch.object(
+                tc.cswap, "switch", side_effect=lambda n:
+                epochs.append(self.controller._others_epoch)):
+            self.controller.on_switch(2, mock.Mock())
+            self.run_last_worker()
+        self.assertGreater(self.controller._others_epoch, epochs[0])
+
     def test_a_new_attempt_clears_any_previous_sticky_error(self):
         self.controller.action_error = "Switch failed: stale old error"
         snap = _snapshot(_account(1, "a@x.com", active=True))
@@ -603,7 +768,29 @@ class TestStartFetch(ControllerTestCase):
         self.controller._start_fetch()
         self.assertEqual(self.controller.generation, 1)
         self.assertTrue(self.controller.refreshing)
-        self.thread_cls.assert_called_once()
+        self.assertEqual(self.started("_fetch"), 1)
+
+    def started(self, name):
+        return sum(call.kwargs["target"] == getattr(self.controller, name)
+                   for call in self.thread_cls.call_args_list)
+
+    def test_a_second_request_waits_for_the_first(self):
+        """It used to throw the running result away, so a user who kept
+        pressing Refresh never saw one."""
+        self.controller.presence_started = True
+        self.controller._start_fetch()
+        self.controller._start_fetch()
+        self.controller._start_fetch()
+        self.assertEqual(self.started("_fetch"), 1)
+        snap = _snapshot(_account(1, "a@x.com", active=True))
+        self.controller._apply_snapshot(snap, 1)
+        self.assertIs(self.controller.snapshot, snap)
+        self.assertEqual(self.started("_fetch"), 2, "one more, not two")
+
+    def test_nothing_is_fetched_while_a_switch_runs(self):
+        self.controller.on_switch(2, mock.Mock())
+        self.controller._start_fetch()
+        self.assertEqual(self.started("_fetch"), 0)
 
     def test_tick_starts_a_fetch_and_signals_repeat(self):
         result = self.controller._tick()
@@ -627,6 +814,90 @@ class TestFetchWorker(ControllerTestCase):
         callback, args = self.host.ui_queue[0]
         self.assertEqual(callback, self.controller._apply_error)
         self.assertEqual(args, ("offline", 3))
+
+    def test_the_claude_cards_do_not_wait_for_the_other_providers(self):
+        with mock.patch.object(tc.cswap, "fetch", return_value=_snapshot()), \
+                mock.patch.object(tc.codex, "accounts") as openai, \
+                mock.patch.object(tc.agy, "accounts") as gemini:
+            self.controller._fetch(3)
+        openai.assert_not_called()
+        gemini.assert_not_called()
+
+
+class TestOtherProviders(ControllerTestCase):
+    def fetch(self, openai=(), gemini=()):
+        with mock.patch.object(tc.codex, "accounts", return_value=list(openai)), \
+                mock.patch.object(tc.agy, "accounts", return_value=list(gemini)), \
+                mock.patch.object(tc.agy, "last_error", return_value=""), \
+                mock.patch.object(tc.reset_forecast, "current", return_value=None):
+            self.controller._start_others()
+            self.run_last_worker()
+        self.host.drain()
+
+    def test_they_show_even_when_cswap_fails(self):
+        self.controller._apply_error("no cswap", 0)
+        self.fetch(openai=[_account(0, "o@x.com", active=True)])
+        self.assertEqual([a.email for a in self.controller.snapshot.openai],
+                         ["o@x.com"])
+
+    def test_refresh_now_reads_gemini_past_its_cache(self):
+        """Also when it is pressed while a reading is under way."""
+        self.controller.snapshot = _snapshot()
+        with mock.patch.object(tc.agy, "accounts", return_value=[]) as gemini:
+            self.controller._start_others()
+            self.controller.refresh_now()
+            for call in list(self.thread_cls.call_args_list):
+                target, args = call.kwargs["target"], call.kwargs["args"]
+                if target == self.controller._fetch_others:
+                    target(*args)
+            self.host.drain()
+            self.run_last_worker()
+            self.host.drain()
+        self.assertEqual([call.kwargs["fresh"] for call in gemini.call_args_list],
+                         [False, True])
+
+    def test_a_failed_reading_keeps_the_cards_and_says_so(self):
+        self.fetch(openai=[_account(0, "o@x.com", active=True)])
+        with mock.patch.object(tc.codex, "accounts", side_effect=OSError("no disk")):
+            self.controller._start_others()
+            self.run_last_worker()
+        self.host.drain()
+        snap = self.controller.snapshot
+        self.assertEqual([a.email for a in snap.openai], ["o@x.com"])
+        self.assertEqual(snap.openai_error, "no disk")
+
+    def test_a_failed_gemini_reading_says_so_too(self):
+        self.fetch(gemini=[_account(0, "g@x.com", active=True)])
+        with mock.patch.object(tc.agy, "accounts", side_effect=OSError("no disk")):
+            self.controller._start_others()
+            self.run_last_worker()
+        self.host.drain()
+        snap = self.controller.snapshot
+        self.assertEqual([a.email for a in snap.agy], ["g@x.com"])
+        self.assertEqual(snap.agy_error, "no disk")
+
+    def test_every_new_snapshot_carries_them(self):
+        self.controller.presence_started = True
+        self.fetch(gemini=[_account(0, "g@x.com", active=True)])
+        self.controller._apply_snapshot(
+            _snapshot(_account(1, "a@x.com", active=True)), 0)
+        self.assertEqual([a.email for a in self.controller.snapshot.agy],
+                         ["g@x.com"])
+
+    def test_a_reading_from_before_a_removal_is_dropped(self):
+        self.controller.snapshot = _snapshot()
+        self.controller.snapshot.openai = [_account(0, "o@x.com")]
+        self.controller._start_others()
+        epoch = self.thread_cls.call_args.kwargs["args"][0]
+        self.controller.on_remove("openai:o@x.com")
+        self.controller._apply_others(
+            {"openai": [_account(0, "o@x.com")], "openai_forecast": None,
+             "agy": [], "agy_error": ""}, epoch)
+        self.assertEqual(self.controller.snapshot.openai, [])
+
+    def test_no_accounts_at_all_keeps_the_loading_state(self):
+        self.fetch()
+        self.assertIsNone(self.controller.snapshot)
 
 
 # --- the real prize: nothing touches the host off the UI thread ------------

@@ -40,6 +40,48 @@ class SwiftPresent(unittest.TestCase):
             raise unittest.SkipTest("macos-swift/ is not in this checkout")
 
 
+class TestRefreshAfterWake(SwiftPresent):
+    def test_every_provider_is_read_again_after_a_sleep(self):
+        """A timer stands still during a sleep, so without this the panel and
+        the icon show the figures from before it for minutes."""
+        for name in ("UsageStore", "AgyStatus", "OpenAIStatus"):
+            source = _read(os.path.join(os.path.dirname(POPOVER_SOURCE),
+                                        name + ".swift"))
+            self.assertRegex(
+                source, r"forName: NSWorkspace\.didWakeNotification[^}]*"
+                        r"self\??\.(refresh\(\)|trackingEnabled)", name)
+
+
+class TestClaudeTabParity(SwiftPresent):
+    def test_a_login_that_was_not_stored_opens_the_tab(self):
+        """As popover_layout.build's claude_warns does."""
+        source = _read(POPOVER_SOURCE)
+        rule = source[source.index("var showsClaudeTab"):]
+        self.assertIn("noActiveText(captureError: captureError).warns",
+                      rule[:rule.index("\n    }\n")])
+
+    def test_the_openai_header_says_when_usage_was_measured(self):
+        self.assertIn('case "openai": return openai.activeAccount?.fetchedAt',
+                      _read(POPOVER_SOURCE))
+
+
+class TestOptionsMenuConditions(SwiftPresent):
+    def condition(self, title):
+        """The innermost `if` around the control with this title."""
+        menu = _read(os.path.join(os.path.dirname(POPOVER_SOURCE),
+                                  "AppOptionsMenu.swift"))
+        before = menu[:menu.index(f'"{title}"')]
+        return re.findall(r"\n +if ([^\n]+) \{", before)[-1]
+
+    def test_the_warmup_picker_stays_without_the_gemini_tracker(self):
+        # The pings go on without the tracker; only SMARTBAR_AGY=off ends them.
+        self.assertEqual(self.condition("Gemini warmup"), "!agy.envDisabled")
+
+    def test_add_account_needs_an_engine_that_can(self):
+        self.assertEqual(self.condition("Add account"),
+                         "trackClaude && store.canSignIn")
+
+
 class TestPanelWidthParity(SwiftPresent):
     def test_the_panels_frame_matches_width(self):
         """The one number that makes the panel the same object on macOS,

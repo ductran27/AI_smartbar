@@ -1,9 +1,10 @@
 """Tests for smartbar.core.warmup — pure gate logic, no I/O."""
+import json
 import os
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from smartbar.core import model, warmup
+from smartbar.core import cswap, model, warmup
 
 NOW = datetime(2026, 7, 19, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -13,13 +14,16 @@ def iso(dt):
 
 
 def acct(email="a@x.com", ok=True, status="ok", resets_at="", pct=0.0,
-         with_5h=True):
+         with_5h=True, active=True, week=None):
     metrics = []
     if with_5h:
         metrics.append(model.Metric(key="5h", label="5h", short="5h",
                                     pct=pct, resets_at=resets_at))
+    if week is not None:
+        metrics.append(model.Metric(key="7d", label="7d", short="7d",
+                                    pct=week[0], resets_at=week[1]))
     return model.Account(number=1, email=email, ok=ok, status=status,
-                         active=True, metrics=metrics)
+                         active=active, metrics=metrics)
 
 
 def state(last=None, count=0):
@@ -204,6 +208,47 @@ class TestShouldWarm(Env):
         self.assertFalse(ok)
         self.assertIn("no 5h", reason)
 
+    def test_a_plan_without_a_5h_window_is_not_a_missing_reading(self):
+        snap = cswap.parse_snapshot(json.dumps({"schemaVersion": 1, "accounts": [
+            {"number": 1, "email": "a@x.com", "active": True,
+             "usageStatus": "ok", "usageFetchedAt": iso(NOW),
+             "usage": {"sevenDay": {"pct": 10.0}}}]}))
+        ok, reason = warmup.should_warm(snap.accounts[0], NOW, state(), NOW)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "no 5-hour limit on this account")
+
+    def test_a_5h_window_without_a_reset_time_is_idle(self):
+        snap = cswap.parse_snapshot(json.dumps({"schemaVersion": 1, "accounts": [
+            {"number": 1, "email": "a@x.com", "active": True,
+             "usageStatus": "ok", "usageFetchedAt": iso(NOW),
+             "usage": {"fiveHour": {"pct": 0}}}]}))
+        ok, reason = warmup.should_warm(snap.accounts[0], NOW, state(), NOW)
+        self.assertTrue(ok, reason)
+
+    def test_inactive_slot_needs_an_engine_that_keeps_session_tokens(self):
+        inactive = acct(active=False)
+        ok, reason = warmup.should_warm(inactive, NOW, state(), NOW)
+        self.assertFalse(ok)
+        self.assertIn("inactive", reason)
+        ok, reason = warmup.should_warm(inactive, NOW, state(), NOW,
+                                        session_safe=True)
+        self.assertTrue(ok, reason)
+
+    def test_active_account_warms_on_any_engine(self):
+        ok, reason = warmup.should_warm(acct(), NOW, state(), NOW,
+                                        session_safe=False)
+        self.assertTrue(ok, reason)
+
+    def test_spent_week_skips_until_it_resets(self):
+        spent = acct(week=(100.0, iso(NOW + timedelta(days=2))))
+        ok, reason = warmup.should_warm(spent, NOW, state(), NOW)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "weekly limit reached")
+        for week in ((100.0, iso(NOW - timedelta(minutes=1))),
+                     (99.0, iso(NOW + timedelta(days=2)))):
+            ok, reason = warmup.should_warm(acct(week=week), NOW, state(), NOW)
+            self.assertTrue(ok, reason)
+
     def test_failure_streak_pauses_until_tomorrow(self):
         st = state()
         for _ in range(warmup.MAX_CONSECUTIVE_FAILURES):
@@ -238,6 +283,18 @@ class TestStateHelpers(Env):
         self.assertNotIn("gone@x.com", st["last"])
         self.assertNotIn("gone@x.com", st["fail"])
         self.assertEqual(st["days"][day]["a@x.com"], 1)
+
+    def test_a_skip_reason_is_new_until_it_repeats(self):
+        st = {}
+        self.assertTrue(warmup.new_skip_reason(st, "a@x.com", "window running"))
+        self.assertFalse(warmup.new_skip_reason(st, "a@x.com", "window running"))
+        self.assertTrue(warmup.new_skip_reason(st, "b@x.com", "window running"))
+        self.assertTrue(warmup.new_skip_reason(st, "a@x.com", "quiet hours"))
+        # After a ping the next "window running" is news again.
+        warmup.record_attempt(st, "a@x.com", NOW)
+        self.assertTrue(warmup.new_skip_reason(st, "a@x.com", "quiet hours"))
+        warmup.prune_state(st, ["a@x.com"], NOW)
+        self.assertEqual(st["skip"], {"a@x.com": "quiet hours"})
 
     def test_failure_streak_records_and_clears(self):
         st = {}

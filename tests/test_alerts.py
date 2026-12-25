@@ -47,6 +47,18 @@ class TestAlerts(unittest.TestCase):
         self.mgr.check(snap(5))          # window reset -> plenty of room again
         self.assertEqual(len(self.mgr.check(snap(91))), 1)
 
+    def test_readings_around_the_line_are_one_alert(self):
+        for build in (snap, openai_snap, agy_snap):
+            with self.subTest(build.__name__):
+                mgr = AlertManager()
+                self.assertEqual([len(mgr.check(build(pct)))
+                                  for pct in (89, 90, 89, 90, 88, 91)],
+                                 [0, 1, 0, 0, 0, 0])
+                self.assertEqual([len(mgr.check(build(pct)))
+                                  for pct in (87.9, 90)], [0, 1])
+                self.assertEqual([len(mgr.check(build(pct, resets="r2")))
+                                  for pct in (89, 90)], [0, 1])
+
     def test_rearm_on_resets_at_change(self):
         self.mgr.check(snap(92, resets="r1"))
         alerts = self.mgr.check(snap(95, resets="r2"))  # new window, still low
@@ -97,6 +109,16 @@ class TestAlerts(unittest.TestCase):
         self.assertEqual(
             self.mgr.check(snap(94, resets="2026-08-24T16:59:59.912345+00:00")),
             [])
+
+    def test_drift_across_a_bucket_edge_does_not_refire(self):
+        self.mgr.check(snap(92, resets="2026-08-24T01:22:29+00:00"))
+        self.assertEqual(
+            self.mgr.check(snap(93, resets="2026-08-24T01:22:31+00:00")), [])
+
+    def test_a_spent_account_is_not_suggested(self):
+        alerts = self.mgr.check(snap(92, other_pct=100))
+        self.assertIn("no accounts left", alerts[0].title)
+        self.assertNotIn("#2", alerts[0].body)
 
     def test_a_genuinely_new_window_still_refires(self):
         self.mgr.check(snap(92, resets="2026-08-24T17:00:00+00:00"))

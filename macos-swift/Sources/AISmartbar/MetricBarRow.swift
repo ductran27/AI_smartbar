@@ -15,10 +15,15 @@ import SwiftUI
 
 struct MetricBarRow: View, Equatable {
     let metric: Metric
+    /// The last reading of an account that has no current one: dimmed, and
+    /// without the caret, which would set a past figure against the time now.
+    var old = false
+    /// OLD_BAR_ALPHA in popover_layout.py.
+    private static let oldBarAlpha = 0.4
     @Environment(\.colorScheme) private var colorScheme
 
     static func == (lhs: MetricBarRow, rhs: MetricBarRow) -> Bool {
-        lhs.metric == rhs.metric
+        lhs.metric == rhs.metric && lhs.old == rhs.old
     }
 
     private var palette: Palette { Palette.of(colorScheme) }
@@ -76,7 +81,8 @@ struct MetricBarRow: View, Equatable {
                         Capsule().fill(palette.barTrack)
                         if fraction > 0 {
                             Capsule()
-                                .fill(metric.status.color(in: colorScheme))
+                                .fill(metric.status.color(in: colorScheme)
+                                    .opacity(old ? Self.oldBarAlpha : 1))
                                 .frame(width: max(7.5, geo.size.width * fraction))
                         }
                         // The pace caret marks how far through the reset window
@@ -88,7 +94,7 @@ struct MetricBarRow: View, Equatable {
                         // (no stated window length, or an unparseable/expired
                         // resetsAt) means no caret at all rather than a guessed
                         // one.
-                        if let pace = metric.paceFraction(now: context.date) {
+                        if !old, let pace = metric.paceFraction(now: context.date) {
                             let half: CGFloat = 1   // PACE_W / 2
                             let center = min(max(geo.size.width * CGFloat(pace), half),
                                             geo.size.width - half)

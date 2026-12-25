@@ -16,6 +16,7 @@ realities of running git from a background agent:
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -28,6 +29,8 @@ from smartbar.core import portable, update
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(os.path.abspath(__file__))))
 GIT_TIMEOUT = 180
 RESCUE_PREFIX = "refs/smartbar-rescue/"
+
+log = logging.getLogger("ai-smartbar-update")
 
 _VERSION_RE = re.compile(r"""__version__\s*=\s*["']([^"']+)["']""")
 
@@ -211,7 +214,24 @@ def checkout(plan, *, reset: bool = False):
 
 
 def restore(head: str, branch: str) -> None:
-    """Put the checkout back where it was before a failed update."""
+    """Put the checkout back where it was before a failed update.
+
+    A build takes minutes, so work done in the checkout meanwhile is parked
+    first, as --reset does."""
+    edits = git("status", "--porcelain", "--untracked-files=no", check=False)
+    commits = git("rev-list", "--max-count=1", "HEAD", "--not", head,
+                  "--remotes", "--tags", check=False)
+    if edits or commits:
+        head_ref, stash_ref = rescue_ref()
+        if commits:
+            log.warning("commits made during the update parked — recover with: "
+                        "git branch smartbar-recovered %s", head_ref)
+        if stash_ref:
+            log.warning("edits made during the update parked — recover with: "
+                        "git stash apply %s", stash_ref)
+        elif edits:
+            log.error("could not park the edits made during the update (git "
+                      "stash create failed); they are gone")
     if branch:
         git("checkout", "--force", branch, check=False)
         git("reset", "--hard", head, check=False)

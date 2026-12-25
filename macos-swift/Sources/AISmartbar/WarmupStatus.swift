@@ -11,6 +11,8 @@ final class WarmupStatus: ObservableObject {
     @Published private(set) var attemptsToday = 0
     @Published private(set) var lastPingAt: Date?
     @Published private(set) var summary = "Active"
+    /// False when the agent that runs the scheduled pings is not installed.
+    @Published private(set) var scheduled = true
     @Published private(set) var isRunningNow = false
     @Published private(set) var hasLoaded = false
     /// Outcome of the last manual warmup; see NowResult.
@@ -20,6 +22,21 @@ final class WarmupStatus: ObservableObject {
     private var nowResultClear: Task<Void, Never>?
     private var generation = 0
 
+    /// Runs the launcher with these arguments and time limit; its JSON or nil.
+    typealias Launch = @Sendable ([String], TimeInterval) -> [String: Any]?
+    private let launch: Launch
+    /// Setting changes and status reads run one after another, so the last
+    /// click is the one that stays and a read never shows an older state.
+    private let settings = DispatchQueue(label: "ai-smartbar.warmup-settings",
+                                         qos: .userInitiated)
+    /// Longest a manual run may take: one ping can last two minutes, and
+    /// there is one per idle account.
+    nonisolated private static let warmNowTimeout: TimeInterval = 1800
+
+    init(launch: @escaping Launch = { Launcher.json($0, timeout: $1) }) {
+        self.launch = launch
+    }
+
     private struct SnapshotData {
         let paused: Bool
         let quiet: String
@@ -27,6 +44,7 @@ final class WarmupStatus: ObservableObject {
         let attemptsToday: Int
         let lastPingAt: Date?
         let summary: String
+        let scheduled: Bool
     }
 
     var menuSummary: String {
@@ -49,11 +67,15 @@ final class WarmupStatus: ObservableObject {
         if maxAge > 0, let last = lastStarted,
            Date().timeIntervalSince(last) < maxAge { return }
         lastStarted = Date()
+        send(["--warmup-status"])
+    }
+
+    private func send(_ args: [String]) {
         generation += 1
         let current = generation
-        Task.detached(priority: .utility) {
-            let parsed = Self.run(["--warmup-status"])
-            await MainActor.run { [weak self] in
+        settings.async { [launch] in
+            let parsed = launch(args, Launcher.timeoutSeconds).flatMap(Self.parse)
+            Task { @MainActor [weak self] in
                 guard let self, current == self.generation, let parsed else { return }
                 self.apply(parsed)
             }
@@ -63,67 +85,36 @@ final class WarmupStatus: ObservableObject {
     func setPaused(_ next: Bool) {
         paused = next
         summary = next ? "Paused" : "Active"
-        generation += 1
-        let current = generation
-        let flag = next ? "on" : "off"
-        Task.detached(priority: .userInitiated) {
-            let parsed = Self.run(["--warmup-paused", flag])
-            await MainActor.run { [weak self] in
-                guard let self, current == self.generation, let parsed else { return }
-                self.apply(parsed)
-            }
-        }
+        send(["--warmup-paused", next ? "on" : "off"])
     }
 
     func setQuiet(_ spec: String) {
         quiet = spec
-        generation += 1
-        let current = generation
-        let arg = spec.isEmpty ? "off" : spec
-        Task.detached(priority: .userInitiated) {
-            let parsed = Self.run(["--warmup-quiet", arg])
-            await MainActor.run { [weak self] in
-                guard let self, current == self.generation, let parsed else { return }
-                self.apply(parsed)
-            }
-        }
+        send(["--warmup-quiet", spec.isEmpty ? "off" : spec])
     }
 
     func setAgyMode(_ mode: String) {
         agyMode = mode
-        generation += 1
-        let current = generation
-        Task.detached(priority: .userInitiated) {
-            let parsed = Self.run(["--warmup-agy", mode])
-            await MainActor.run { [weak self] in
-                guard let self, current == self.generation, let parsed else { return }
-                self.apply(parsed)
-            }
-        }
+        send(["--warmup-agy", mode])
     }
 
     func warmNow(onComplete: @escaping () -> Void = {}) {
         guard !isRunningNow else { return }
         isRunningNow = true
         showNowResult(nil)
-        // Pings counted today before the run, so the outcome can say how
-        // many this run sent. nil until the first status read.
-        let attemptsBefore = hasLoaded ? attemptsToday : nil
         generation += 1
         let current = generation
-        Task.detached(priority: .userInitiated) {
-            let raw = Launcher.json(["--warmup-now"])
+        Task.detached(priority: .userInitiated) { [launch] in
+            let raw = launch(["--warmup-now"], Self.warmNowTimeout)
             let parsed = raw.flatMap(Self.parse)
-            let ok = raw?["ok"] as? Bool == true
+            let result = Self.nowResult(raw)
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.isRunningNow = false
                 if current == self.generation, let parsed {
                     self.apply(parsed)
                 }
-                self.showNowResult(Self.nowResult(
-                    ran: parsed != nil, ok: ok,
-                    before: attemptsBefore, after: parsed?.attemptsToday))
+                self.showNowResult(result)
                 onComplete()
             }
         }
@@ -153,25 +144,28 @@ final class WarmupStatus: ObservableObject {
         if nowResult?.failed == true { showNowResult(nil) }
     }
 
-    nonisolated static func nowResult(ran: Bool, ok: Bool,
-                                      before: Int?, after: Int?) -> NowResult {
-        guard ran else {
+    /// The outcome of `--warmup-now` from its JSON, nil when it did not run.
+    nonisolated static func nowResult(_ raw: [String: Any]?) -> NowResult {
+        guard let raw else {
             return NowResult(text: "Couldn't start warmup", failed: true)
         }
-        guard ok else {
+        if raw["busy"] as? Bool == true {
+            return NowResult(text: "Warmup already running", failed: false)
+        }
+        guard raw["ok"] as? Bool == true else {
             return NowResult(text: "Some windows didn't warm up — see warmup.log",
                              failed: true)
         }
-        // A run across midnight resets the day's count; then `after` alone
-        // is this run's pings.
-        guard let before, let after else {
-            return NowResult(text: "Warmed up idle windows", failed: false)
-        }
-        let sent = after >= before ? after - before : after
-        switch sent {
+        // Why an idle window was left alone, as the runner words it.
+        let held = raw["held"] as? String ?? ""
+        switch (raw["sent"] as? NSNumber)?.intValue ?? 0 {
+        case 0 where !held.isEmpty:
+            return NowResult(text: held.prefix(1).uppercased() + held.dropFirst(),
+                             failed: true)
         case 0: return NowResult(text: "No idle windows to warm up", failed: false)
         case 1: return NowResult(text: "Warmed up 1 idle window", failed: false)
-        default: return NowResult(text: "Warmed up \(sent) idle windows", failed: false)
+        case let sent:
+            return NowResult(text: "Warmed up \(sent) idle windows", failed: false)
         }
     }
 
@@ -183,10 +177,7 @@ final class WarmupStatus: ObservableObject {
         attemptsToday = data.attemptsToday
         lastPingAt = data.lastPingAt
         summary = data.summary
-    }
-
-    nonisolated private static func run(_ args: [String]) -> SnapshotData? {
-        Launcher.json(args).flatMap(parse)
+        scheduled = data.scheduled
     }
 
     nonisolated private static func parse(_ raw: [String: Any]) -> SnapshotData? {
@@ -207,7 +198,8 @@ final class WarmupStatus: ObservableObject {
             agyMode: agyMode,
             attemptsToday: attemptsToday,
             lastPingAt: lastPingAt,
-            summary: summary
+            summary: summary,
+            scheduled: raw["scheduled"] as? Bool ?? true
         )
     }
 }

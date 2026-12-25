@@ -34,6 +34,9 @@ struct PopoverView: View {
     /// Where the header's scroll buttons go next, reported by the card list
     /// on screen. Empty when that list does not scroll.
     @State private var listStep = CardListStep()
+    /// The slot a switch was asked for. UsageStore.switchInFlight is also true
+    /// while an account is being removed.
+    @State private var switchingTo: Int?
 
     private var palette: Palette { Palette.of(colorScheme) }
 
@@ -66,6 +69,7 @@ struct PopoverView: View {
                     if openai.accounts.isEmpty {
                         providerEmptyState(
                             loading: !openai.hasFetched || openai.isRefreshing,
+                            error: openai.lastError,
                             message: "No OpenAI accounts found — sign in to Codex CLI")
                     } else {
                         if let forecast = openai.forecast {
@@ -77,23 +81,24 @@ struct PopoverView: View {
                     if agy.accounts.isEmpty {
                         providerEmptyState(
                             loading: !agy.hasFetched || agy.isRefreshing,
+                            error: agy.lastError,
                             message: "No Gemini accounts found — sign in with agy login")
                     } else {
                         agyList
                     }
-                } else if let snapshot = store.snapshot {
-                    if snapshot.activeAccount == nil {
-                        Label(snapshot.accounts.isEmpty
-                                ? "No accounts yet — sign in to Claude Code and it will be registered automatically"
-                                : "Current login isn't registered — adding it automatically",
-                              systemImage: "person.crop.circle.badge.plus")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(palette.textSecondary)
-                            .lineLimit(2)
-                    }
-                    accountList(snapshot)
                 } else {
-                    loadingOrError
+                    if let notice = store.engineNotice, !notice.isEmpty {
+                        engineRow(notice)
+                    }
+                    if let snapshot = store.snapshot,
+                       !snapshot.accounts.isEmpty || store.lastError == nil {
+                        if snapshot.activeAccount == nil {
+                            noActiveAccount(snapshot)
+                        }
+                        accountList(snapshot)
+                    } else {
+                        loadingOrError
+                    }
                 }
                 warmupActivity
                 footer
@@ -163,11 +168,18 @@ struct PopoverView: View {
             // Per provider: OpenAI cards have no switcher, so a Claude switch
             // must not mark their active card "Switching…".
             switching: account.provider == "agy" ? agy.switchInFlight
-                : account.provider == "claude" ? store.switchInFlight : false,
+                : account.provider == "claude" && store.switchInFlight
+                    && switchingTo == account.number,
+            busy: account.provider == "agy" ? agy.switchInFlight
+                : account.provider == "claude" && store.switchInFlight,
+            captureError: account.provider == "claude" ? captureError : "",
+            canSignIn: account.provider == "claude" && store.canSignIn,
+            onSignIn: { [store] in store.signIn(account.number) },
             onSwitch: { [store, agy] in
                 if account.provider == "agy" {
                     agy.switchTo(account.email)
                 } else {
+                    switchingTo = account.number
                     store.switchTo(account.number)
                 }
             },
@@ -177,14 +189,27 @@ struct PopoverView: View {
                 } else if account.provider == "agy" {
                     agy.remove(account.email)
                 } else {
+                    switchingTo = nil
                     store.removeAccount(account.number)
                 }
             })
             .equatable()
     }
 
-    private var hasClaudeAccounts: Bool {
-        trackClaude && !(store.snapshot?.accounts.isEmpty ?? true)
+    /// Why the login in use could not be stored, "" when it is.
+    private var captureError: String { store.captureError ?? "" }
+
+    /// Without any account, Claude still has something to show: that its first
+    /// read is running, why it failed, or that a login could not be stored.
+    /// Not on a machine without claude-swap (mirror of popover_layout.build's
+    /// claude_waits and claude_warns).
+    private var showsClaudeTab: Bool {
+        guard trackClaude else { return false }
+        if let snapshot = store.snapshot,
+           !snapshot.accounts.isEmpty
+            || snapshot.noActiveText(captureError: captureError).warns { return true }
+        return (store.snapshot == nil || store.lastError != nil)
+            && store.lastError != String(describing: CswapError.notFound)
     }
 
     private var enabledTrackers: [String] {
@@ -199,7 +224,7 @@ struct PopoverView: View {
     /// only with two or more (mirror of popover_layout.build).
     private var availableTabs: [String] {
         var tabs: [String] = []
-        if hasClaudeAccounts { tabs.append("claude") }
+        if showsClaudeTab { tabs.append("claude") }
         if trackOpenAI && !openai.envDisabled && !openai.accounts.isEmpty {
             tabs.append("openai")
         }
@@ -239,7 +264,8 @@ struct PopoverView: View {
     }
 
     @ViewBuilder
-    private func providerEmptyState(loading: Bool, message: String) -> some View {
+    private func providerEmptyState(loading: Bool, error: String?,
+                                    message: String) -> some View {
         if loading {
             HStack(spacing: 9) {
                 ProgressView()
@@ -248,11 +274,56 @@ struct PopoverView: View {
                     .font(.system(size: 12.5))
                     .foregroundStyle(palette.textSecondary)
             }
+        } else if let error {
+            errorLine(error)
         } else {
             Label(message, systemImage: "person.crop.circle")
                 .font(.system(size: 12.5))
                 .foregroundStyle(palette.textSecondary)
                 .lineLimit(2)
+        }
+    }
+
+    private func errorLine(_ text: String) -> some View {
+        Label(text, systemImage: "exclamationmark.triangle")
+            .font(.system(size: 12.5))
+            .foregroundStyle(palette.warning)
+            .lineLimit(2)      // popover_layout caps the error at 2 lines
+            .help(text)
+    }
+
+    @ViewBuilder
+    private func noActiveAccount(_ snapshot: Snapshot) -> some View {
+        let line = snapshot.noActiveText(captureError: captureError)
+        if line.warns {
+            errorLine(line.text)
+        } else {
+            Label(line.text,
+                  systemImage: "person.crop.circle.badge.plus")
+                .font(.system(size: 12.5))
+                .foregroundStyle(palette.textSecondary)
+                .lineLimit(2)
+        }
+    }
+
+    /// claude-swap is too old for this app: one line and its button.
+    private func engineRow(_ notice: String) -> some View {
+        HStack(spacing: 10) {
+            Text(notice)
+                .font(.system(size: 12.5))
+                .foregroundStyle(palette.text)
+                .lineLimit(1)
+                .help(notice)
+            Spacer(minLength: 6.5)
+            Button(store.engineUpdating ? "Updating…" : "Update") {
+                store.updateEngine()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(store.engineUpdating)
+            .help("Install the newer claude-swap")
+            .accessibilityLabel(store.engineUpdating
+                                ? "Updating claude-swap" : "Update claude-swap")
         }
     }
 
@@ -491,11 +562,10 @@ struct PopoverView: View {
             Text("AI smartbar")
                 .font(.system(size: 16.5, weight: .semibold))
                 .foregroundStyle(palette.text)
-            // Measurement time for the active provider tab (Claude via cswap,
-            // Gemini via agy): when usage was actually read, not when we last
-            // polled. OpenAI cards carry their own "Usage measured" hover.
+            // Measurement time for the active provider tab: when usage was
+            // actually read, not when we last polled.
             if let updated = headerUpdatedDate {
-                Text("Updated \(updated.formatted(date: .omitted, time: .shortened))")
+                Text("Updated \(TimeRemaining.clockOrDay(updated))")
                     .font(.system(size: 12.5))
                     .foregroundStyle(palette.textTertiary)
                     .lineLimit(1)
@@ -518,8 +588,11 @@ struct PopoverView: View {
             }
             HStack(spacing: 0) {
                 Button {
-                    if trackClaude { store.refresh(force: true) }
-                    if trackOpenAI { openai.refresh() }
+                    if trackClaude {
+                        store.refresh(force: true)
+                        plans.refresh()
+                    }
+                    if trackOpenAI { openai.refresh(fresh: true) }
                     if trackAgy { agy.refresh() }
                 } label: {
                     // A fetch is a Python run of a few seconds: spin in the
@@ -548,6 +621,7 @@ struct PopoverView: View {
     private var headerUpdatedDate: Date? {
         switch selectedProvider {
         case "claude": return store.snapshot?.dataDate
+        case "openai": return openai.activeAccount?.fetchedAt
         case "agy": return agy.dataDate
         default: return nil
         }
@@ -555,12 +629,14 @@ struct PopoverView: View {
 
     private var headerIsStale: Bool {
         (selectedProvider == "claude" && store.isStale)
+            || (selectedProvider == "openai" && openai.isStale)
             || (selectedProvider == "agy" && agy.isStale)
     }
 
     private var headerStaleError: String? {
         switch selectedProvider {
         case "claude": return store.lastError
+        case "openai": return openai.lastError
         case "agy": return agy.lastError
         default: return nil
         }
@@ -611,6 +687,13 @@ struct PopoverView: View {
             if let polled = agy.lastRefresh {
                 parts.append("agy polled \(polled.formatted(date: .omitted, time: .standard))")
             }
+        } else if selectedProvider == "openai" {
+            if let measured = openai.activeAccount?.fetchedAt {
+                parts.append("Usage measured \(measured.formatted(date: .abbreviated, time: .shortened))")
+            }
+            if let polled = openai.lastRefresh {
+                parts.append("Codex files read \(polled.formatted(date: .omitted, time: .standard))")
+            }
         } else {
             if let measured = store.snapshot?.dataDate {
                 parts.append("Usage measured \(measured.formatted(date: .omitted, time: .standard))")
@@ -625,10 +708,7 @@ struct PopoverView: View {
     @ViewBuilder
     private var loadingOrError: some View {
         if let error = store.lastError {
-            Label(error, systemImage: "exclamationmark.triangle")
-                .font(.system(size: 12.5))
-                .foregroundStyle(palette.warning)
-                .lineLimit(2)      // popover_layout caps the error at 2 lines
+            errorLine(error)
         } else {
             HStack(spacing: 9) {
                 ProgressView()

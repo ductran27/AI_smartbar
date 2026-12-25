@@ -19,9 +19,8 @@ final class GeminiAlertTracker {
         for metric in account.metrics {
             let key = "\(account.email)-\(metric.key)"
             if metric.pct >= threshold {
-                let window = UsageStore.windowIdentity(metric.resetsAt)
-                if fired[key] == window { continue }
-                fired[key] = window
+                if UsageStore.sameWindow(fired[key], metric.resetsAt) { continue }
+                fired[key] = metric.resetsAt
                 let title = "Gemini: \(metric.label) — \(metric.usedPct)% used"
                 var lines: [String] = []
                 let countdown = metric.liveCountdown()
@@ -36,7 +35,7 @@ final class GeminiAlertTracker {
                 }
                 alerts.append(GeminiAlert(title: title,
                                           body: lines.joined(separator: "\n")))
-            } else {
+            } else if metric.pct < threshold - UsageStore.rearmMargin {
                 fired.removeValue(forKey: key)
             }
         }

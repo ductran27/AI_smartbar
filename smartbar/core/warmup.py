@@ -28,6 +28,9 @@ MAX_CONSECUTIVE_FAILURES = 3
 # a full 5h remaining at 0% used is treated as unstarted/idle.
 AGY_DEFAULT_GROUPS = ("gemini", "3p")
 AGY_WINDOW_SLACK_MINUTES = 2
+# An AGY window is five hours long, yet the next one is often started later
+# than that. In this span after a ping every skip is logged with its reading.
+AGY_LATE_HOURS = (5, 7)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -44,6 +47,15 @@ def five_hour_metric(account):
         if metric.key == "5h":
             return metric
     return None
+
+
+def weekly_limit_spent(account, now, key: str = "7d") -> bool:
+    """True while the account is out of weekly budget: every ping is refused."""
+    for metric in account.metrics:
+        if metric.key == key and metric.pct >= 100:
+            resets = parse_iso(metric.resets_at) if metric.resets_at else None
+            return resets is not None and resets > now
+    return False
 
 
 def window_idle(account, now) -> bool:
@@ -110,19 +122,25 @@ def consecutive_failures(state: dict, ident: str, now) -> int:
 def _rate_gate(state: dict, ident: str, now) -> tuple[bool, str]:
     streak = consecutive_failures(state, ident, now)
     if streak >= MAX_CONSECUTIVE_FAILURES:
-        return False, f"{streak} failures in a row — paused until tomorrow"
+        return False, f"paused until tomorrow after {streak} failures"
     last = state.get("last", {}).get(ident)
     if last is not None and now - datetime.fromtimestamp(last, tz=timezone.utc) \
             < timedelta(minutes=COOLDOWN_MINUTES):
-        return False, "cooldown"
+        return False, f"{COOLDOWN_MINUTES} min cooldown"
     cap = _env_int("SMARTBAR_WARMUP_DAILY_CAP", DEFAULT_DAILY_CAP)
     if attempts_today(state, ident, now) >= cap:
         return False, f"daily cap ({cap}) reached"
     return True, "idle window, all gates passed"
 
 
-def should_warm(account, now, state, fetched_at, quiet: str | None = None):
-    """(bool, reason). fetched_at: aware datetime of the snapshot, or None."""
+def should_warm(account, now, state, fetched_at, quiet: str | None = None,
+                session_safe: bool = False):
+    """(bool, reason). fetched_at: aware datetime of the snapshot, or None.
+
+    session_safe: the installed claude-swap keeps a token that a `cswap run`
+    session refreshed. Without that, a ping of a slot that is not active can
+    sign it out. The active account runs on the default login either way.
+    """
     quiet_spec = os.environ.get("SMARTBAR_WARMUP_QUIET", "") if quiet is None else quiet
     if in_quiet_hours(quiet_spec, now):
         return False, "quiet hours"
@@ -142,11 +160,17 @@ def should_warm(account, now, state, fetched_at, quiet: str | None = None):
             return False, "re-login required (stored credential dead)"
         if status and status != "ok":
             return False, f"no usage data ({status})"
+        if status == "ok" and account.metrics:
+            return False, "no 5-hour limit on this account"
         return False, "no 5h usage data"
     if fetched_at is None or now - fetched_at > timedelta(minutes=MAX_SNAPSHOT_AGE_MINUTES):
-        return False, "snapshot stale or unknown age"
+        return False, "stale usage data"
     if not window_idle(account, now):
         return False, "window running"
+    if weekly_limit_spent(account, now):
+        return False, "weekly limit reached"
+    if not (account.active or session_safe):
+        return False, "inactive account, needs a newer claude-swap"
     ident = account_identity(account.email, account.org_uuid)
     return _rate_gate(state, ident, now)
 
@@ -183,6 +207,23 @@ def agy_five_hour_metric(account, group: str):
         if metric.key == target:
             return metric
     return None
+
+
+def agy_reading(account, group: str) -> str:
+    """The figures behind a decision, for the log; "" without a reading."""
+    metric = agy_five_hour_metric(account, group)
+    if metric is None:
+        return ""
+    return f"{metric.pct:g}% used, resets {metric.resets_at or 'unknown'}"
+
+
+def agy_window_late(state: dict, ident: str, now) -> bool:
+    """Whether the window the last ping started should just have ended."""
+    last = state.get("last", {}).get(ident)
+    if last is None:
+        return False
+    hours = (now.timestamp() - last) / 3600
+    return AGY_LATE_HOURS[0] < hours < AGY_LATE_HOURS[1]
 
 
 def agy_window_idle(account, group: str, now) -> bool:
@@ -224,9 +265,11 @@ def should_warm_agy(account, group: str, now, state, fetched_at,
             return False, "account not active"
         return False, f"no {group}:5h usage data"
     if fetched_at is None or now - fetched_at > timedelta(minutes=MAX_SNAPSHOT_AGE_MINUTES):
-        return False, "snapshot stale or unknown age"
+        return False, "stale usage data"
     if not agy_window_idle(account, group, now):
         return False, "window running"
+    if weekly_limit_spent(account, now, f"{group}:7d"):
+        return False, "weekly limit reached"
     ident = agy_identity(account.email, group)
     return _rate_gate(state, ident, now)
 
@@ -235,6 +278,18 @@ def record_attempt(state: dict, ident: str, now) -> None:
     day = state.setdefault("days", {}).setdefault(_day_key(now), {})
     day[ident] = day.get(ident, 0) + 1
     state.setdefault("last", {})[ident] = now.timestamp()
+    # The next skip is logged again: "window running" shows the ping took.
+    state.get("skip", {}).pop(ident, None)
+
+
+def new_skip_reason(state: dict, ident: str, reason: str) -> bool:
+    """Remember why `ident` was skipped; True when that changed. A state
+    that lasts for days is then one log line, not one every ten minutes."""
+    reasons = state.setdefault("skip", {})
+    if reasons.get(ident) == reason:
+        return False
+    reasons[ident] = reason
+    return True
 
 
 def record_failure(state: dict, ident: str, now) -> int:
@@ -253,17 +308,32 @@ def record_success(state: dict, ident: str) -> None:
     state.get("fail", {}).pop(ident, None)
 
 
+def _from_today(entry, now) -> bool:
+    """Whether a "last" (timestamp) or "fail" (dict) entry is from today."""
+    if isinstance(entry, dict):
+        return entry.get("day") == _day_key(now)
+    return isinstance(entry, (int, float)) \
+        and _day_key(datetime.fromtimestamp(entry, tz=timezone.utc)) == _day_key(now)
+
+
 def prune_state(state: dict, current_identities, now) -> None:
-    """Drop day buckets older than STATE_KEEP_DAYS and unknown identities."""
+    """Drop day buckets older than STATE_KEEP_DAYS and unknown identities.
+
+    Only the live AGY login and the chosen groups are known in a run, so
+    today's entries of the others stay: the daily cap and the failure pause
+    must still hold when that account or group comes back."""
     keep_from = _day_key(now - timedelta(days=STATE_KEEP_DAYS))
     known = set(current_identities)
     days = state.get("days", {})
     for day in [d for d in days if d < keep_from]:
         del days[day]
-    for day in days.values():
-        for ident in [e for e in day if e not in known]:
-            del day[ident]
-    for section in ("last", "fail"):
+    for day, counts in days.items():
+        for ident in [e for e in counts if e not in known
+                      and not (e.startswith("agy:") and day == _day_key(now))]:
+            del counts[ident]
+    for section in ("last", "fail", "skip"):
         entries = state.get(section, {})
-        for ident in [e for e in entries if e not in known]:
+        for ident in [e for e in entries if e not in known
+                      and not (e.startswith("agy:")
+                               and _from_today(entries[e], now))]:
             del entries[ident]

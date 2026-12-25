@@ -16,9 +16,11 @@ this runs with no Swift toolchain.
 from __future__ import annotations
 
 import os
+import re
 import unittest
 
 import smartbar
+from smartbar.core import alerts
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(smartbar.__file__)))
 SWIFT_DIR = os.path.join(REPO, "macos-swift", "Sources", "AISmartbar")
@@ -57,6 +59,29 @@ class TestLockoutAlertEscalationParity(SwiftPresent):
         self.assertIn("No other account available", body)
 
 
+class TestWindowParity(SwiftPresent):
+    def test_both_allow_the_same_drift_of_a_reset_time(self):
+        text = _read(USAGE_STORE_SOURCE)
+        match = re.search(r"windowTolerance: TimeInterval = (\d+)", text)
+        self.assertIsNotNone(match, "could not find the tolerance")
+        self.assertEqual(int(match.group(1)), alerts.WINDOW_TOLERANCE_S)
+        self.assertIn("< windowTolerance", text)
+
+
+class TestRearmParity(SwiftPresent):
+    def test_all_three_re_arm_at_the_same_distance(self):
+        store = _read(USAGE_STORE_SOURCE)
+        match = re.search(r"rearmMargin: Double = ([\d.]+)", store)
+        self.assertIsNotNone(match, "could not find the margin")
+        self.assertEqual(float(match.group(1)), alerts.REARM_MARGIN)
+        for source in (USAGE_STORE_SOURCE, OPENAI_ALERTS_SOURCE,
+                       GEMINI_ALERTS_SOURCE):
+            self.assertRegex(
+                _read(source),
+                r"else if metric\.pct < threshold - \w+\.rearmMargin \{\s*"
+                r"fired\.removeValue", source)
+
+
 class TestGeminiAlertsParity(SwiftPresent):
     def test_gemini_alerts_file_exists(self):
         self.assertTrue(
@@ -64,9 +89,9 @@ class TestGeminiAlertsParity(SwiftPresent):
             "expected GeminiAlerts.swift to exist beside UsageStore.swift",
         )
 
-    def test_gemini_alerts_shares_window_identity(self):
+    def test_gemini_alerts_shares_the_window_check(self):
         text = _read(GEMINI_ALERTS_SOURCE)
-        self.assertIn("UsageStore.windowIdentity", text)
+        self.assertIn("UsageStore.sameWindow(", text)
 
     def test_gemini_alerts_matches_title_and_body_wording(self):
         text = _read(GEMINI_ALERTS_SOURCE)
@@ -81,9 +106,9 @@ class TestOpenAIAlertsParity(SwiftPresent):
             "expected OpenAIAlerts.swift to exist beside UsageStore.swift",
         )
 
-    def test_openai_alerts_shares_window_identity(self):
+    def test_openai_alerts_shares_the_window_check(self):
         text = _read(OPENAI_ALERTS_SOURCE)
-        self.assertIn("UsageStore.windowIdentity", text)
+        self.assertIn("UsageStore.sameWindow(", text)
 
     def test_openai_alerts_matches_title_and_body_wording(self):
         text = _read(OPENAI_ALERTS_SOURCE)

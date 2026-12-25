@@ -39,7 +39,7 @@ import tkinter as tk
 from PIL import Image
 
 from smartbar import __version__, presence_client
-from smartbar.core import paths, portable, presence
+from smartbar.core import login_watch, paths, portable, presence
 from smartbar.core.panel_tray import SEPARATOR, PanelTray
 from smartbar.paint.tray_icon import render_pills
 
@@ -410,6 +410,11 @@ class Tray(PanelTray):
         finally:
             self.root.after(self.interval * 1000, self._tick)
 
+    def _login_tick(self):
+        """Look for a new Claude login; check_login never raises."""
+        self.controller.check_login()
+        self.root.after(login_watch.WATCH_SECONDS * 1000, self._login_tick)
+
     def _presence_tick(self):
         """Re-announce this device; the counts land on the next poll. Same
         self-rescheduling shape as _tick, for the same reason."""
@@ -529,6 +534,7 @@ def main():
     tray = Tray(root)
     tray.controller._start_fetch()
     root.after(tray.interval * 1000, tray._tick)
+    root.after(login_watch.WATCH_SECONDS * 1000, tray._login_tick)
     if presence.enabled():
         root.after(int(presence.interval()) * 1000, tray._presence_tick)
     # pystray's Icon.run() is only main-thread-mandatory on macOS, so here

@@ -4,7 +4,9 @@
 # opt-in — nothing warms without it. See the warmup spec in docs/superpowers.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PLIST="$HOME/Library/LaunchAgents/com.ductran.ai-smartbar.warmup.plist"
+LABEL="com.ductran.ai-smartbar.warmup"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+UPDATING=0; [[ "${SMARTBAR_UPDATE_APPLY:-}" == "1" ]] && UPDATING=1
 
 # Plist bodies below splice paths into XML: a checkout under "~/R&D/…" or a
 # HOME with "<" produced a plist launchd rejects (an update-apply rollback
@@ -24,39 +26,73 @@ if [[ "${1:-}" == "--uninstall" ]]; then
   exit 0
 fi
 
+# The updater runs with a bare PATH and rolls the whole update back when an
+# installer fails, so there a tool that is not found leaves the agent alone.
+missing() {
+  if [[ "$UPDATING" == "1" ]]; then
+    echo "$1 not found; the warmup agent stays as it is."
+    exit 0
+  fi
+  echo "$2"
+  exit 1
+}
+
+# The claude to bake into the plist: launchd's PATH misses one installed by
+# nvm, volta or asdf. An update sees no such PATH either and keeps the one
+# the plist already has.
+find_claude() {
+  local installed="" on_path candidate
+  if [[ -f "$PLIST" ]]; then
+    installed="$(/usr/libexec/PlistBuddy -c \
+      'Print :EnvironmentVariables:SMARTBAR_CLAUDE' "$PLIST" 2>/dev/null || true)"
+  fi
+  on_path="$(command -v claude || true)"
+  if [[ "$UPDATING" == "1" ]]; then
+    set -- "$installed" "$on_path"
+  else
+    set -- "$on_path" "$installed"
+  fi
+  for candidate in "${SMARTBAR_CLAUDE:-}" "$@" "$HOME/.local/bin/claude"; do
+    candidate="${candidate/#\~\//$HOME/}"
+    if [[ -f "$candidate" && -x "$candidate" ]]; then
+      printf '%s' "$candidate"
+      return
+    fi
+  done
+}
+
 command -v cswap >/dev/null || [[ -x "$HOME/.local/bin/cswap" ]] \
-  || { echo "Install claude-swap first (pipx install claude-swap)"; exit 1; }
-command -v claude >/dev/null || [[ -x "$HOME/.local/bin/claude" ]] \
-  || { echo "Install the claude CLI first (the warmup pings through it)"; exit 1; }
+  || missing cswap "Install claude-swap first (pipx install claude-swap)"
 
 # This device's settings (SMARTBAR_WARMUP_DAILY_CAP, _QUIET…) — see the note
 # in install/macos-swift.sh for why config.env exists and why it is re-read
 # here on every install rather than remembered.
 CONFIG_PLIST="$("$REPO/bin/ai-smartbar" --print-config plist || true)"
 
-# Bake the RESOLVED claude path: `command -v claude` passing here proves it
-# is on the INSTALLING SHELL's PATH (nvm/volta/asdf), not on the fixed PATH
-# the plist bakes below — the exact silent-death the 2026-07-22 fix chased.
 # config.env's own SMARTBAR_CLAUDE (already in CONFIG_PLIST) wins; only add
 # ours when the user set none, to keep the plist free of duplicate keys.
 CLAUDE_PLIST=""
 if ! printf '%s' "$CONFIG_PLIST" | grep -q "SMARTBAR_CLAUDE"; then
-  CLAUDE_BIN="$(command -v claude || true)"
-  if [[ -n "$CLAUDE_BIN" ]]; then
-    CLAUDE_PLIST="
+  CLAUDE_BIN="$(find_claude)"
+  [[ -n "$CLAUDE_BIN" ]] \
+    || missing claude "Install the claude CLI first (the warmup pings through it)"
+  CLAUDE_PLIST="
     <key>SMARTBAR_CLAUDE</key><string>$(xml_escape "$CLAUDE_BIN")</string>"
-  fi
 fi
 
 # launchd hands agents a bare PATH (/usr/bin:/bin) — cswap resolves the
 # claude CLI via PATH, so bake the usual install dirs in. The runner also
 # hardens its subprocess PATH itself; this is belt and suspenders.
-cat > "$PLIST" <<EOF
+# AbandonProcessGroup: unloading the job must not kill a cswap or claude that
+# is in the middle of a token refresh.
+mkdir -p "$HOME/.cache/ai-smartbar" "$(dirname "$PLIST")"
+NEW="$(mktemp)"
+cat > "$NEW" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>com.ductran.ai-smartbar.warmup</string>
+  <key>Label</key><string>${LABEL}</string>
   <key>ProgramArguments</key>
   <array>
     <string>${XREPO}/bin/ai-smartbar</string>
@@ -69,11 +105,20 @@ cat > "$PLIST" <<EOF
   </dict>
   <key>StartInterval</key><integer>600</integer>
   <key>RunAtLoad</key><true/>
+  <key>AbandonProcessGroup</key><true/>
   <key>StandardErrorPath</key><string>${XHOME}/.cache/ai-smartbar/warmup-agent.log</string>
 </dict>
 </plist>
 EOF
-mkdir -p "$HOME/.cache/ai-smartbar"
+# Every run starts the checkout's current code, so an unchanged job that is
+# loaded needs no reload.
+if [[ -f "$PLIST" ]] && cmp -s "$NEW" "$PLIST" \
+   && launchctl list "$LABEL" >/dev/null 2>&1; then
+  rm -f "$NEW"
+  echo "Warmup agent already current."
+  exit 0
+fi
+mv "$NEW" "$PLIST"
 launchctl unload "$PLIST" 2>/dev/null || true
 launchctl load "$PLIST"
 echo "Warmup agent installed (every 10 min, gate-checked)."

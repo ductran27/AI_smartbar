@@ -10,6 +10,8 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PLIST="$HOME/Library/LaunchAgents/com.ductran.ai-smartbar.update.plist"
+# Present while the plist on disk is newer than the job launchd has loaded.
+RELOAD_PENDING="$HOME/.cache/ai-smartbar/update-agent.reload"
 # How often launchd fires the check. Resolved by the CLI, not here, so the
 # floor and the env-beats-config.env order live in one tested place — and so
 # the value can come from ~/.config/ai-smartbar/config.env and therefore
@@ -34,7 +36,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --uninstall)
       launchctl unload "$PLIST" 2>/dev/null || true
-      rm -f "$PLIST"
+      rm -f "$PLIST" "$RELOAD_PENDING"
       echo "Update agent uninstalled — this device no longer self-updates."
       exit 0 ;;
     --channel)   CHANNEL="${2:?--channel needs release|main}"; shift 2 ;;
@@ -113,18 +115,21 @@ cat > "$NEW" <<EOF
   </dict>
   <key>StartInterval</key><integer>${INTERVAL}</integer>
   <key>RunAtLoad</key><true/>
+  <key>AbandonProcessGroup</key><true/>
   <key>StandardErrorPath</key><string>${XHOME}/.cache/ai-smartbar/update-agent.log</string>
 </dict>
 </plist>
 EOF
 
-# "Already current" needs BOTH an identical plist AND a loaded job: after a
-# failed load (or a manual bootout) the bytes matched, every re-run exited 0
-# here, and nothing was actually scheduled until the next login. Inside the
-# job (APPLY=1) the plist is by definition loaded.
+# "Already current" needs BOTH an identical plist AND a job loaded from it:
+# after a failed load (or a manual bootout) the bytes matched, every re-run
+# exited 0 here, and nothing was actually scheduled until the next login. The
+# same goes for a reload an update had to defer. Inside the job (APPLY=1)
+# neither can be repaired, so only the bytes count.
 if [[ -f "$PLIST" ]] && cmp -s "$NEW" "$PLIST" \
    && { [[ "${SMARTBAR_UPDATE_APPLY:-}" == "1" ]] \
-        || launchctl list com.ductran.ai-smartbar.update >/dev/null 2>&1; }; then
+        || { [[ ! -e "$RELOAD_PENDING" ]] \
+             && launchctl list com.ductran.ai-smartbar.update >/dev/null 2>&1; }; }; then
   rm -f "$NEW"
   echo "Update agent already current (channel=$CHANNEL, every $((INTERVAL/3600))h)."
   exit 0
@@ -133,11 +138,14 @@ mv "$NEW" "$PLIST"
 
 if [[ "${SMARTBAR_UPDATE_APPLY:-}" == "1" ]]; then
   # We ARE the update job right now: unloading would kill this very process
-  # mid-update. The new plist takes effect at the next login/load.
+  # mid-update. The new plist takes effect at the next login, or when this
+  # script is next run by hand.
+  : > "$RELOAD_PENDING"
   echo "Update agent plist refreshed; reload deferred (running inside the job)."
   exit 0
 fi
 launchctl unload "$PLIST" 2>/dev/null || true
 launchctl load "$PLIST"
+rm -f "$RELOAD_PENDING"
 echo "Update agent installed (channel=$CHANNEL, every $((INTERVAL/3600))h + at login)."
 echo "Log: ~/.cache/ai-smartbar/update.log — opt out: $0 --uninstall"

@@ -47,6 +47,19 @@ final class OpenAIAlertsTests: XCTestCase {
         XCTAssertEqual(tracker.check(openaiAccount(pct: 94, resetsAt: "r2"), threshold: 90).count, 1)
     }
 
+    func testReadingsAroundTheLineAreOneAlert() {
+        let tracker = OpenAIAlertTracker()
+        XCTAssertEqual([89, 90, 89, 90, 88, 91].map {
+            tracker.check(openaiAccount(pct: $0), threshold: 90).count
+        }, [0, 1, 0, 0, 0, 0])
+        XCTAssertEqual([87.9, 90].map {
+            tracker.check(openaiAccount(pct: $0), threshold: 90).count
+        }, [0, 1], "two points below re-arms")
+        XCTAssertEqual([89, 90].map {
+            tracker.check(openaiAccount(pct: $0, resetsAt: "r2"), threshold: 90).count
+        }, [0, 1], "and so does a new window")
+    }
+
     func testSubsecondDriftDoesNotRefire() {
         let tracker = OpenAIAlertTracker()
         XCTAssertEqual(

@@ -11,6 +11,8 @@ the user's real ~/.cache/ai-smartbar/warmup.log.
 - SMARTBAR_WARMUP_AGY=off: existing Claude warmup tests never invoke a real
   `agy` CLI installed on the developer's machine. Tests for AGY warmup set
   SMARTBAR_WARMUP_AGY explicitly.
+- SMARTBAR_OPENAI_LIVE=off: no test starts the machine's own `codex`. Tests of
+  the live reading set it, and a stand-in program, themselves.
 - SMARTBAR_CACHE_DIR / SMARTBAR_CONFIG_DIR: a per-run temp sandbox, so
   module-level constants (LOG_FILE, STATE_FILE, …) frozen at import time
   point somewhere disposable. Explicitly exported values win — a developer
@@ -25,6 +27,7 @@ import tempfile
 
 os.environ.setdefault("SMARTBAR_PRESENCE", "off")
 os.environ.setdefault("SMARTBAR_WARMUP_AGY", "off")
+os.environ.setdefault("SMARTBAR_OPENAI_LIVE", "off")
 
 _SANDBOX = None
 if not os.environ.get("SMARTBAR_CACHE_DIR") \

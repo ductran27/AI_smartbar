@@ -135,12 +135,107 @@ class TestAccountStates(Env):
         self.assertFalse(model.switch_blocked(
             account(ok=False, status="token_expired")))
 
+    def test_a_failed_read_says_why_and_when_it_is_tried_again(self):
+        failed = account(ok=False, status="unavailable")
+        self.assertEqual(model.state_text(failed), "Usage not available")
+        failed.usage_error = "http-429"
+        failed.retry_at = "2026-07-24T18:30:00Z"
+        self.assertEqual(
+            model.state_text(failed),
+            "Rate limited. Retry at " + model.clock_text(failed.retry_at))
+
+    def test_only_the_active_card_offers_to_restore_its_login(self):
+        foreign = account(ok=False, status="foreign_credential")
+        self.assertIn("another account's login", model.state_text(foreign))
+        self.assertTrue(model.needs_restore(foreign))
+        foreign.active = False
+        self.assertFalse(model.needs_restore(foreign))
+
+    def test_best_switch_skips_spent_and_disabled_accounts(self):
+        spent = account(2, active=False, metrics=[metric("5h", 90.0)])
+        held = account(3, active=False, metrics=[metric("5h", 5.0)])
+        held.disabled = True
+        snap = model.Snapshot(accounts=[
+            account(1, metrics=[metric("5h", 95)]), spent, held])
+        self.assertIsNone(model.best_switch(snap))
+        held.disabled = False
+        self.assertEqual(model.best_switch(snap).number, 3)
+
     def test_best_switch_skips_dead_credentials(self):
         snap = model.Snapshot(accounts=[
             account(1, active=True, metrics=[metric("5h", 95)]),
             account(2, active=False, ok=False, status="relogin_required"),
         ])
         self.assertIsNone(model.best_switch(snap))
+
+
+class TestLastGoodReading(Env):
+    NOW = datetime(2026, 7, 24, 18, 0, tzinfo=timezone.utc)
+    LATER = "2026-07-24T20:00:00Z"
+
+    def failed(self, *rows, minutes=12):
+        found = account(ok=False, status="unavailable")
+        found.last_good = list(rows)
+        found.last_good_at = (
+            self.NOW - timedelta(minutes=minutes)).isoformat()
+        return found
+
+    def test_the_card_draws_it_with_its_age(self):
+        old = self.failed(metric("5h", 62.0, resets_at=self.LATER))
+        self.assertEqual([r.pct for r in model.old_metrics(old, self.NOW)],
+                         [62.0])
+        self.assertEqual(model.card_text(old, self.NOW),
+                         "Usage not available. Read 12m ago")
+
+    def test_a_window_that_has_reset_since_is_left_out(self):
+        old = self.failed(metric("5h", 62.0,
+                                 resets_at="2026-07-24T17:59:00Z"))
+        self.assertEqual(model.old_metrics(old, self.NOW), [])
+        self.assertEqual(model.card_text(old, self.NOW),
+                         "Usage not available")
+
+    def test_nothing_acts_on_it(self):
+        old = self.failed(metric("5h", 5.0, resets_at=self.LATER))
+        old.active = False
+        self.assertIsNone(model.worst(old))
+        self.assertEqual(model.pill_states(old), [])
+        self.assertIsNone(model.best_switch(model.Snapshot(accounts=[old])))
+
+    def test_a_current_reading_hides_it(self):
+        old = self.failed(metric("5h", 62.0, resets_at=self.LATER))
+        old.metrics = [metric("5h", 3.0)]
+        self.assertEqual(model.old_metrics(old, self.NOW), [])
+
+    def test_it_is_carried_from_one_snapshot_to_the_next(self):
+        good = account(metrics=[metric("5h", 62.0, resets_at=self.LATER)])
+        good.fetched_at = "2026-07-24T17:48:00Z"
+        before = model.Snapshot(accounts=[good])
+        for _ in range(2):      # also from a snapshot that had none itself
+            after = model.Snapshot(accounts=[
+                account(ok=False, status="unavailable"),
+                account(2, email="b@x.com", ok=False, status="unavailable")])
+            model.keep_last_good(after, before)
+            self.assertEqual(after.accounts[0].last_good, good.metrics)
+            self.assertEqual(after.accounts[0].last_good_at, good.fetched_at)
+            self.assertEqual(after.accounts[1].last_good, [])
+            before = after
+        model.keep_last_good(after, None)       # the first snapshot
+
+    def test_the_engines_own_reading_wins(self):
+        good = account(metrics=[metric("5h", 62.0)])
+        good.fetched_at = "2026-07-24T17:48:00Z"
+        own = self.failed(metric("5h", 70.0))
+        model.keep_last_good(model.Snapshot(accounts=[own]),
+                             model.Snapshot(accounts=[good]))
+        self.assertEqual(own.last_good[0].pct, 70.0)
+
+    def test_a_login_that_could_not_be_stored_says_why(self):
+        dead = account(ok=False, status="relogin_required")
+        self.assertEqual(model.card_text(dead, self.NOW, "no answer"),
+                         "Login not saved: no answer")
+        dead.active = False
+        self.assertIn("Re-login required",
+                      model.card_text(dead, self.NOW, "no answer"))
 
 
 class TestNeedsRegistration(Env):
@@ -330,9 +425,17 @@ class TestMenuBarLabel(Env):
                                        countdown="3h 9m")])
         self.assertEqual(model.menu_bar_label(acct, "reset", "5h"), "3h 9m")
 
-    def test_absent_window_shows_nothing(self):
+    def test_an_account_without_a_5h_window_reads_its_weekly_one(self):
         only_weekly = account(metrics=[metric("7d", 30.0)])
         self.assertEqual(model.menu_bar_label(only_weekly, "percentLeft", "5h"),
+                         "70%")
+        grouped = account(metrics=[metric("gemini:7d", 40.0)])
+        self.assertEqual(model.menu_bar_label(grouped, "percentLeft", "5h"),
+                         "60%")
+
+    def test_absent_window_shows_nothing(self):
+        only_short = account(metrics=[metric("5h", 30.0)])
+        self.assertEqual(model.menu_bar_label(only_short, "percentLeft", "7d"),
                          "")
 
     def test_no_data_shows_nothing(self):
@@ -575,6 +678,21 @@ class TestProviderModel(unittest.TestCase):
     def test_provider_defaults_keep_every_existing_constructor_working(self):
         self.assertEqual(account().provider, "claude")
         self.assertEqual(model.Snapshot().openai, [])
+
+    def test_saved_resets_are_one_short_line(self):
+        now = datetime(2027, 1, 1, 12, tzinfo=timezone.utc)
+        third = datetime(2027, 1, 3, 12).astimezone().isoformat()  # local
+        for count, until, text in (
+                (1, third, "1 saved reset, use by 3 Jan"),
+                (2, third, "2 saved resets, first ends 3 Jan"),
+                (1, "", "1 saved reset"), (3, "", "3 saved resets"),
+                (0, "", ""), (None, "", ""), (None, third, ""),
+                # An old count: the reset it spoke of has ended.
+                (1, "2026-12-31T12:00:00Z", ""),
+                (2, "2026-12-31T12:00:00Z", "")):
+            acct = account()
+            acct.saved_resets, acct.saved_resets_until = count, until
+            self.assertEqual(model.saved_resets_text(acct, now), text)
 
     def test_signed_out_accounts_explain_themselves(self):
         acct = account(ok=False, status="signed_out", metrics=[metric("7d")])

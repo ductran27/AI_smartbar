@@ -3,7 +3,7 @@
 
 `list --json` -> 2 accounts; an account whose marker file exists reports a
 running 5h window (future resetsAt), otherwise an idle one (empty resetsAt).
-`run <n> -- args...` mirrors REAL cswap semantics: the claude binary is
+`run <n> [--no-share-history] -- args...` mirrors REAL cswap semantics: the claude binary is
 resolved from PATH by cswap itself (session.py does shutil.which), and
 everything after `--` is passed to claude as ARGUMENTS — a path-like
 claude token there is the v1 runner bug and fails loudly.
@@ -55,9 +55,14 @@ def main():
                               account(2, "bravo@test.dev", os.path.exists(marker(2))),
                           ]}))
         return 0
-    if len(sys.argv) >= 4 and sys.argv[1] == "run" and sys.argv[3] == "--":
+    if len(sys.argv) >= 4 and sys.argv[1] == "run" and "--" in sys.argv:
+        split = sys.argv.index("--")
         n = sys.argv[2]
-        claude_args = sys.argv[4:]
+        claude_args = sys.argv[split + 1:]
+        if sys.argv[3:split] != ["--no-share-history"]:
+            print(f"mock: the ping would share history: {sys.argv[3:split]}",
+                  file=sys.stderr)
+            return 2
         # Real cswap resolves `claude` itself (session.py shutil.which) —
         # the runner must make PATH carry it, and must never smuggle the
         # binary path in as an argument.

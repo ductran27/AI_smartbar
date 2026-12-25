@@ -71,6 +71,7 @@ final class AgyStatus: ObservableObject {
     }
 
     private var timer: Timer?
+    private var wakeObserver: NSObjectProtocol?
     private var generation = 0  // stamps fetches; a removal supersedes them
     private var lastStarted: Date?
     private let alerts = GeminiAlertTracker()
@@ -94,9 +95,21 @@ final class AgyStatus: ObservableObject {
     }
 
     init() {
+        // The timer stands still while the Mac sleeps.
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
         if trackingEnabled {
             refresh()
             startTimer()
+        }
+    }
+
+    deinit {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
         }
     }
 
@@ -161,7 +174,7 @@ final class AgyStatus: ObservableObject {
                 self.lastRefresh = Date()
                 guard let fetched else {
                     self.isStale = !self.accounts.isEmpty
-                    self.lastError = "last refresh failed; showing old data"
+                    self.lastError = "Could not read the Gemini accounts"
                     return
                 }
                 if fetched.disabled {
@@ -290,6 +303,7 @@ final class AgyStatus: ObservableObject {
             account.provider = "agy"
             account.plan = row["plan"] as? String ?? ""
             account.stateTextOverride = row["stateText"] as? String ?? ""
+            account.savedResetsText = row["savedResetsText"] as? String ?? ""
             account.switchable = row["switchable"] as? Bool ?? false
             return account
         }

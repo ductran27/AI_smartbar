@@ -349,11 +349,12 @@ class TestActionDispatchInvokesTheRightHandler(GuiStubbedTestCase):
         tray._on_update.assert_not_called()
         tray._on_switch.assert_not_called()
 
-    def test_refresh_hit_calls_start_fetch_and_nothing_else(self):
+    def test_refresh_hit_refreshes_and_nothing_else(self):
         mod = _reimport("smartbar.windows.tray")
         tray = self._tray_with_mocked_actions(mod)
+        tray.controller.refresh_now = mock.Mock()
         tray._on_popover_action("refresh")
-        tray.controller._start_fetch.assert_called_once_with()
+        tray.controller.refresh_now.assert_called_once_with()
         tray._quit.assert_not_called()
         tray._on_update.assert_not_called()
         tray._on_switch.assert_not_called()
@@ -901,19 +902,90 @@ class TestTabActionUpdatesProviderAndLayout(GuiStubbedTestCase):
         self.assertEqual(kwargs.get("provider"), "openai")
 
 
+class TestClaudeStateReachesThePanel(GuiStubbedTestCase):
+    def layout_of(self, tray):
+        with mock.patch.object(panel_tray.popover_layout, "build") as build:
+            tray._popover_layout()
+        return build.call_args.kwargs
+
+    def test_a_first_read_and_its_failure_are_passed_on(self):
+        from smartbar.core import model as core_model
+        mod = _reimport("smartbar.windows.tray")
+        # Another provider was read first, so there is a snapshot already.
+        tray = _bare_tray(mod, snapshot=core_model.Snapshot())
+        self.assertTrue(self.layout_of(tray)["loading"])
+        tray.controller.last_error = "cswap timed out"
+        self.assertEqual(self.layout_of(tray)["error"], "cswap timed out")
+        tray.controller.last_error = ""
+        tray.controller.presence_started = True
+        self.assertFalse(self.layout_of(tray)["loading"])
+
+    def test_the_text_menu_names_the_failure_too(self):
+        from smartbar.core import model as core_model
+        mod = _reimport("smartbar.windows.tray")
+        tray = _bare_tray(mod, snapshot=core_model.Snapshot())
+        tray.popover = None
+        failed = "cswap error — see tray.log"
+        self.assertNotIn(failed, [r.label for r in tray.menu_rows()
+                                  if r is not panel_tray.SEPARATOR])
+        tray.controller.failures = 1
+        self.assertIn(failed, [r.label for r in tray.menu_rows()
+                               if r is not panel_tray.SEPARATOR])
+
+    def test_a_running_action_is_passed_on(self):
+        mod = _reimport("smartbar.windows.tray")
+        tray = _bare_tray(mod)
+        self.assertIs(self.layout_of(tray)["action_running"], False)
+        tray.controller.action_running = True
+        self.assertIs(self.layout_of(tray)["action_running"], True)
+
+    def test_capture_error_and_engine_notice_are_passed_on(self):
+        mod = _reimport("smartbar.windows.tray")
+        tray = _bare_tray(mod)
+        tray.controller.capture_error = "no answer"
+        tray.controller.engine_notice = "Update claude-swap"
+        tray.controller.engine_updating = True
+        kwargs = self.layout_of(tray)
+        self.assertEqual(kwargs["capture_error"], "no answer")
+        # Left over from before Claude was switched off: it opens a tab.
+        with mock.patch.object(tray.controller, "tracker_enabled",
+                               return_value=False):
+            self.assertEqual(self.layout_of(tray)["capture_error"], "")
+        self.assertEqual(kwargs["engine_notice"], "Update claude-swap")
+        self.assertIs(kwargs["engine_updating"], True)
+
+    def test_the_update_button_updates_the_engine(self):
+        mod = _reimport("smartbar.windows.tray")
+        tray = _bare_tray(mod)
+        with mock.patch.object(tray.controller, "update_engine") as update:
+            tray._on_popover_action("engine:update")
+        update.assert_called_once_with()
+
+
 class TestOptimisticFlip(GuiStubbedTestCase):
     """TrayController.on_switch owns WHEN the optimistic flip runs (pinned
     in test_tray_controller.py's TestOnSwitch); _flip_active_optimistically
-    is WHAT Windows does with it -- genuinely host-bound per the design's
-    own divergence note, since the repaint is made through this host's own
-    state.
-
-    Unlike Linux, the icon/title/menu are deliberately NOT repainted here
-    (see that method's own docstring): only the account list and the panel
-    (if one is open) move immediately -- the icon lags one apply_snapshot
-    cycle behind, same as macOS, exactly as this port did before the
-    extraction.
+    is WHAT Windows does with it. The repaint is the controller's, which
+    knows whose usage the icon shows.
     """
+
+    def test_a_flip_leaves_the_icon_with_the_chosen_provider(self):
+        from smartbar.core import model as core_model
+        mod = _reimport("smartbar.windows.tray")
+        rows = [core_model.Metric(key="5h", label="5h", short="5h", pct=30.0)]
+        snap = core_model.Snapshot(accounts=[
+            core_model.Account(number=1, email="a@x.com", active=True),
+            core_model.Account(number=2, email="b@x.com")])
+        snap.openai = [core_model.Account(number=1, email="o@x.com",
+                                          active=True, metrics=rows)]
+        tray = _bare_tray(mod, snapshot=snap)
+        tray.controller.prefs["statusProvider"] = "openai"
+        with mock.patch.object(tray, "set_icon") as set_icon, \
+             mock.patch.object(tray, "set_title"), \
+             mock.patch.object(tray, "rebuild_menu"):
+            tray._flip_active_optimistically(2)
+        self.assertEqual(set_icon.call_args.args[0],
+                         core_model.pill_states(snap.openai[0]))
 
     def test_flip_moves_active_without_touching_generation(self):
         from smartbar.core import model as core_model

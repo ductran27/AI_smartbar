@@ -19,9 +19,16 @@ struct AccountCardView: View, Equatable {
     /// address — both Claude facts, looked up by email by the parent.
     let claudePlan: String
     let claudeDevices: Int
-    /// A switch on this card's provider is running: Make Active waits for
-    /// it, and the card it is switching to shows "Switching…".
+    /// A switch to this account is running: it shows "Switching…".
     let switching: Bool
+    /// A switch or a removal on this card's provider is running: the buttons
+    /// that start another one wait for it.
+    let busy: Bool
+    /// Why the login in use could not be stored, "" when it is.
+    var captureError = ""
+    /// claude-swap can sign in to one slot by itself.
+    var canSignIn = false
+    var onSignIn: () -> Void = {}
     let onSwitch: () -> Void
     let onRemove: () -> Void
     @Environment(\.colorScheme) private var colorScheme
@@ -57,6 +64,9 @@ struct AccountCardView: View, Equatable {
         lhs.account == rhs.account && lhs.claudePlan == rhs.claudePlan
             && lhs.claudeDevices == rhs.claudeDevices
             && lhs.switching == rhs.switching
+            && lhs.busy == rhs.busy
+            && lhs.captureError == rhs.captureError
+            && lhs.canSignIn == rhs.canSignIn
     }
 
     /// "20x", "Pro", or "" — the plan suffix alone, drawn as its own
@@ -142,43 +152,44 @@ struct AccountCardView: View, Equatable {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            if confirmToken == removalToken && !account.active {
+            if confirmToken == removalToken && account.removable {
                 confirmHeader
             } else {
                 cardHeader
             }
+            if !account.warning.isEmpty {
+                warningLine(account.warningText(canSignIn: canSignIn),
+                            signIn: offersSignIn && !account.switchBlocked)
+            }
             if account.metrics.isEmpty {
-                if account.switchBlocked {
-                    // A dead credential is the one data-less state that
-                    // needs a drawn mark rather than an SF Symbol — the
-                    // whole point of ProviderMark is that Linux's cairo
-                    // painter can reproduce the exact same shape (see its
-                    // file header), which "person.crop.circle.badge.
-                    // exclamationmark" cannot. Same icon/gap as the
-                    // footer's "update held" pause mark (INLINE_ICON/
-                    // INLINE_ICON_GAP in the shared theme).
-                    HStack(alignment: .top, spacing: 4) {
-                        ProviderMark(kind: "warn")
-                            .frame(width: 11.5, height: 11.5)
-                        Text(account.stateText)
-                            .lineLimit(2)
+                // By the minute: the age of the last reading moves, and one
+                // of its windows can reset, while the card is skipped.
+                TimelineView(.everyMinute) { context in
+                    VStack(alignment: .leading, spacing: 9) {
+                        stateLine(account.cardText(now: context.date,
+                                                   captureError: captureError,
+                                                   canSignIn: canSignIn))
+                        rows(account.oldMetrics(now: context.date), old: true)
                     }
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(palette.warning)
-                } else {
-                    Label(account.stateText, systemImage: "hourglass")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(palette.textSecondary)
-                        .lineLimit(2)
                 }
             } else {
-                // ROW_GAP in the shared theme.
-                VStack(spacing: 9) {
-                    ForEach(account.metrics) { metric in
-                        MetricBarRow(metric: metric)
-                            .equatable()
+                if account.signedOut, let readAt = account.fetchedAt {
+                    TimelineView(.everyMinute) { context in
+                        Text(Account.readAge(readAt, now: context.date))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(palette.textSecondary)
                     }
                 }
+                rows(account.metrics)
+            }
+            if !account.savedResetsText.isEmpty {
+                // Where the user spends one. The app never does it by itself.
+                Text(account.savedResetsText)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(palette.text)
+                    .lineLimit(1)
+                    .help(account.provider == "agy"
+                          ? "Use it in agy: /usage" : "Use it in Codex: /usage")
             }
         }
         .padding(.vertical, 11.5)
@@ -223,7 +234,58 @@ struct AccountCardView: View, Equatable {
         // OpenAI list reordered) is dropped, not parked: parked, it came
         // back armed the moment the same slot/address lined up again.
         .onChange(of: removalToken) { _ in confirmToken = nil }
-        .onChange(of: account.active) { _ in confirmToken = nil }
+        .onChange(of: account.removable) { _ in confirmToken = nil }
+    }
+
+    // ROW_GAP in the shared theme.
+    private func rows(_ metrics: [Metric], old: Bool = false) -> some View {
+        VStack(spacing: 9) {
+            ForEach(metrics) { metric in
+                MetricBarRow(metric: metric, old: old)
+                    .equatable()
+            }
+        }
+    }
+
+    private var offersSignIn: Bool { canSignIn && account.needsSignIn }
+
+    @ViewBuilder
+    private func stateLine(_ text: String) -> some View {
+        if account.switchBlocked || account.needsRestore {
+            warningLine(text, signIn: offersSignIn && account.switchBlocked)
+        } else {
+            Label(text, systemImage: "hourglass")
+                .font(.system(size: 12.5))
+                .foregroundStyle(palette.textSecondary)
+                .lineLimit(2)
+        }
+    }
+
+    /// A state that needs the user is marked with a drawn mark rather than an
+    /// SF Symbol — the whole point of ProviderMark is that Linux's cairo
+    /// painter can reproduce the exact same shape (see its file header). Same
+    /// icon/gap as the footer's "update held" pause mark (INLINE_ICON/
+    /// INLINE_ICON_GAP in the shared theme).
+    private func warningLine(_ text: String, signIn: Bool) -> some View {
+        HStack(spacing: 10) {
+            HStack(alignment: .top, spacing: 4) {
+                ProviderMark(kind: "warn")
+                    .frame(width: 11.5, height: 11.5)
+                Text(text)
+                    .lineLimit(2)
+            }
+            .font(.system(size: 12.5))
+            .foregroundStyle(palette.warning)
+            if signIn {
+                Spacer(minLength: 0)
+                Button("Sign in") { onSignIn() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(busy)
+                    .help("Sign in as \(account.email) in Terminal")
+                    .accessibilityLabel("Sign in as \(account.email)")
+            }
+        }
     }
 
     private var cardHeader: some View {
@@ -250,7 +312,7 @@ struct AccountCardView: View, Equatable {
             // reserving it only on hover let the header expand into that
             // space when idle, then re-truncate the instant the pointer
             // arrived (the shared layout's FINDING 4, popover_layout._card).
-            if !account.active {
+            if account.removable {
                 Button { confirmToken = removalToken } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 12.5, weight: .semibold))
@@ -260,7 +322,8 @@ struct AccountCardView: View, Equatable {
                         .opacity(hovering ? 1 : 0)
                 }
                 .buttonStyle(.plain)
-                // Enabled always (only its OPACITY follows the pointer):
+                .disabled(busy)
+                // Not disabled off hover (only its OPACITY follows the pointer):
                 // .disabled(!hovering) meant a VoiceOver or keyboard user
                 // could never remove an account.
                 .help("Remove \(account.email) from AI smartbar")
@@ -273,6 +336,14 @@ struct AccountCardView: View, Equatable {
                 // The optimistic flip already moved the card here, but the
                 // switch is still running: say so instead of claiming ACTIVE.
                 switchingChip
+            } else if account.needsRestore {
+                // The login in use is another account's, so "ACTIVE" would
+                // be wrong.
+                Button("Restore login") { onSwitch() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(busy)
+                    .help("Claude Code returns to \(account.email)")
             } else if account.active {
                 Text("ACTIVE")
                     .font(.system(size: 11.5, weight: .bold))
@@ -281,6 +352,8 @@ struct AccountCardView: View, Equatable {
                     .padding(.vertical, 4)
                     .background(Capsule()
                         .fill(Status.green.color(in: colorScheme)))
+            } else if account.signedOut {
+                chip("Signed out", palette.text)
             } else if account.provider == "openai" || (account.provider == "agy" && !account.switchable) {
                 // Read-only card: no switcher configured for this login.
                 EmptyView()
@@ -288,7 +361,7 @@ struct AccountCardView: View, Equatable {
                 Button("Make Active") { onSwitch() }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled((account.provider == "claude" && account.switchBlocked) || switching)
+                .disabled((account.provider == "claude" && account.switchBlocked) || busy)
                 .help(account.provider == "agy"
                       ? "Switch agy to \(account.email)"
                       : account.switchBlocked
@@ -326,6 +399,7 @@ struct AccountCardView: View, Equatable {
                 // palette's own value and the claim is true.
                 .tint(palette.danger)
                 .controlSize(.small)
+                .disabled(busy)
                 .help(removeConfirmHelp)
                 .accessibilityLabel("Confirm removing \(account.email)")
                 Button("Keep") { confirmToken = nil }
@@ -351,9 +425,13 @@ struct AccountCardView: View, Equatable {
     /// neutral fill as a disabled control (BUTTON_DISABLED/CHIP_H/
     /// SIZE_CHIP in the shared theme) rather than an accent.
     private var planBadge: some View {
-        Text(accountBadge)
+        chip(accountBadge, palette.textSecondary)
+    }
+
+    private func chip(_ text: String, _ color: Color) -> some View {
+        Text(text)
             .font(.system(size: 11.5))
-            .foregroundStyle(palette.textSecondary)
+            .foregroundStyle(color)
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
             .background(Capsule().fill(palette.buttonDisabled))

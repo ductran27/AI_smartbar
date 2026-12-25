@@ -184,3 +184,18 @@ class TestAccountIdentity(SwiftPresent):
             source = f.read()
         self.assertIn("plans.plans[account.identity]", source)
         self.assertIn("presence.counts[account.identity]", source)
+
+
+class TestStateTextParity(SwiftPresent):
+    def test_every_cswap_status_has_one_text_in_both_languages(self):
+        with open(MODELS_SOURCE, encoding="utf-8") as f:
+            source = f.read()
+        body = source[source.index("static func text(forStatus"):
+                      source.index("static func switchBlocked")]
+        swift = dict(re.findall(r'case "(\w+)":\s+return "([^"]+)"', body))
+        # Python writes the OpenAI and Gemini texts itself; Swift shows them.
+        self.assertEqual(swift, {
+            status: text for status, text in model.STATE_TEXT.items()
+            if status in swift})
+        for status in ("unavailable", "foreign_credential", "capturing"):
+            self.assertIn(status, swift)

@@ -23,6 +23,10 @@ final class OpenAIStatus: ObservableObject {
     @Published private(set) var icon: NSImage = MenuBarIcon.image(for: [])
     @Published private(set) var isRefreshing = false
     @Published private(set) var hasFetched = false
+    /// The last read failed, and `accounts` are from the one before it.
+    @Published private(set) var isStale = false
+    @Published private(set) var lastError: String?
+    @Published private(set) var lastRefresh: Date?   // last read that worked
     @Published private(set) var envDisabled = false
     @Published private(set) var trackingEnabled: Bool =
         TrackerPreference.isEnabled(TrackerPreference.trackOpenAIKey)
@@ -62,6 +66,7 @@ final class OpenAIStatus: ObservableObject {
     }
 
     private var timer: Timer?
+    private var wakeObserver: NSObjectProtocol?
     private var generation = 0  // stamps fetches; a removal supersedes them
     private var lastStarted: Date?
     private let alerts = OpenAIAlertTracker()
@@ -74,9 +79,21 @@ final class OpenAIStatus: ObservableObject {
     }
 
     init() {
+        // The timer stands still while the Mac sleeps.
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
         if trackingEnabled {
             refresh()
             startTimer()
+        }
+    }
+
+    deinit {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
         }
     }
 
@@ -115,6 +132,8 @@ final class OpenAIStatus: ObservableObject {
             timer = nil
             generation += 1
             isRefreshing = false
+            isStale = false
+            lastError = nil
             removeError = nil
             accounts = []
             forecast = nil
@@ -123,8 +142,9 @@ final class OpenAIStatus: ObservableObject {
     }
 
     /// `ifOlderThan` lets the popover-open path skip a spawn when a fetch
-    /// just ran; timers, the Refresh button and removals pass nothing.
-    func refresh(ifOlderThan maxAge: TimeInterval = 0) {
+    /// just ran; timers and removals pass nothing. `fresh` (the Refresh
+    /// button) asks Codex now instead of taking an answer of the last minutes.
+    func refresh(ifOlderThan maxAge: TimeInterval = 0, fresh: Bool = false) {
         guard trackingEnabled, !envDisabled else { return }
         if maxAge > 0, let last = lastStarted,
            Date().timeIntervalSince(last) < maxAge { return }
@@ -133,12 +153,19 @@ final class OpenAIStatus: ObservableObject {
         generation += 1
         let current = generation
         Task.detached(priority: .utility) {
-            let fetched = Self.fetchResult()
+            let fetched = Self.fetchResult(fresh: fresh)
             await MainActor.run { [weak self] in
                 guard let self, current == self.generation else { return }
                 self.isRefreshing = false
                 self.hasFetched = true
-                guard let fetched else { return }
+                guard let fetched else {
+                    self.isStale = !self.accounts.isEmpty
+                    self.lastError = "Could not read the OpenAI accounts"
+                    return
+                }
+                self.isStale = false
+                self.lastError = nil
+                self.lastRefresh = Date()
                 if fetched.disabled {
                     self.envDisabled = true
                     self.timer?.invalidate()
@@ -187,10 +214,11 @@ final class OpenAIStatus: ObservableObject {
 
     /// nil = helper unavailable (missing checkout, bad JSON); keep the
     /// last-good list rather than blanking the tab on a hiccup.
-    nonisolated private static func fetchResult() -> FetchResult? {
+    nonisolated private static func fetchResult(fresh: Bool) -> FetchResult? {
         // One shared answer via the shared Launcher (was ~25 lines of
         // inlined Process setup — see Launcher.swift).
-        guard let raw = Launcher.json(["--openai", "--json"]) else { return nil }
+        guard let raw = Launcher.json(
+            ["--openai", "--json"] + (fresh ? ["--fresh"] : [])) else { return nil }
         if raw["disabled"] as? Bool == true {
             return FetchResult(accounts: [], disabled: true)
         }
@@ -216,6 +244,7 @@ final class OpenAIStatus: ObservableObject {
             account.provider = "openai"
             account.plan = row["plan"] as? String ?? ""
             account.stateTextOverride = row["stateText"] as? String ?? ""
+            account.savedResetsText = row["savedResetsText"] as? String ?? ""
             return account
         }
         return FetchResult(accounts: accounts,

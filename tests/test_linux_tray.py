@@ -572,7 +572,7 @@ class TestControllerDelegation(GuiStubbedTestCase):
         tray = _bare_tray(mod)
         tray.controller = mock.MagicMock(name="controller")
         mod.Tray._on_popover_action(tray, "refresh")
-        tray.controller._start_fetch.assert_called_once_with()
+        tray.controller.refresh_now.assert_called_once_with()
 
     def test_confirm_remove_action_delegates_to_on_remove(self):
         mod = _reimport("smartbar.linux.tray")

@@ -19,9 +19,8 @@ final class OpenAIAlertTracker {
         for metric in account.metrics {
             let key = "\(account.email)-\(metric.key)"
             if metric.pct >= threshold {
-                let window = UsageStore.windowIdentity(metric.resetsAt)
-                if fired[key] == window { continue }
-                fired[key] = window
+                if UsageStore.sameWindow(fired[key], metric.resetsAt) { continue }
+                fired[key] = metric.resetsAt
                 let title = "OpenAI: \(metric.label) — \(metric.usedPct)% used"
                 var lines: [String] = []
                 let countdown = metric.liveCountdown()
@@ -29,7 +28,7 @@ final class OpenAIAlertTracker {
                 if !account.email.isEmpty { lines.append("Account: \(account.email)") }
                 alerts.append(OpenAIAlert(title: title,
                                           body: lines.joined(separator: "\n")))
-            } else {
+            } else if metric.pct < threshold - UsageStore.rearmMargin {
                 fired.removeValue(forKey: key)
             }
         }

@@ -59,6 +59,19 @@ final class GeminiAlertsTests: XCTestCase {
         )
     }
 
+    func testReadingsAroundTheLineAreOneAlert() {
+        let tracker = GeminiAlertTracker()
+        XCTAssertEqual([89, 90, 89, 90, 88, 91].map {
+            tracker.check(agyAccount(pct: $0), threshold: 90).count
+        }, [0, 1, 0, 0, 0, 0])
+        XCTAssertEqual([87.9, 90].map {
+            tracker.check(agyAccount(pct: $0), threshold: 90).count
+        }, [0, 1], "two points below re-arms")
+        XCTAssertEqual([89, 90].map {
+            tracker.check(agyAccount(pct: $0, resetsAt: "r2"), threshold: 90).count
+        }, [0, 1], "and so does a new window")
+    }
+
     func testSubsecondDriftDoesNotRefire() {
         let tracker = GeminiAlertTracker()
         XCTAssertEqual(

@@ -17,12 +17,15 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 
-from smartbar.core import agy, branding, cswap, paths, portable, warmup
+from smartbar.core import (agy, branding, cswap, engine, paths, portable,
+                           warmup)
 from smartbar.core.cswap import CswapError
 from smartbar.core.model import account_identity
 
@@ -32,6 +35,8 @@ STATE_FILE = os.path.join(CACHE_DIR, "warmup-state.json")
 LOCK_FILE = os.path.join(CACHE_DIR, "warmup.lock")
 LOG_FILE = os.path.join(CACHE_DIR, "warmup.log")
 PING_TIMEOUT = 120
+PREFS_LOCK_WAIT = 5
+AGENT_PLIST = "~/Library/LaunchAgents/com.ductran.ai-smartbar.warmup.plist"
 
 log = logging.getLogger("ai-smartbar-warmup")
 
@@ -194,10 +199,15 @@ def ping_argv(account_number: int, extra: list) -> list:
     SessionStart hooks and Stop hooks (a Discord webhook fired ~10×/day
     from this very machine; found in the 2026-08-24 audit). Only the
     project-local settings of the empty ping cwd load — i.e. nothing —
-    and OAuth is untouched (verified live: keychain auth still works)."""
-    return [cswap._binary(), "run", str(account_number), "--",
+    and OAuth is untouched (verified live: keychain auth still works).
+
+    --no-share-history and --no-session-persistence keep it out of the
+    user's history: claude-swap 1.7 and later link a slot's history into
+    ~/.claude unless told not to, and claude saves a transcript per ping."""
+    return [cswap._binary(), "run", str(account_number),
+            "--no-share-history", "--",
             *extra, "-p", ".", "--max-turns", "1", "--strict-mcp-config",
-            "--setting-sources", "local"]
+            "--setting-sources", "local", "--no-session-persistence"]
 
 
 def load_state() -> dict:
@@ -239,17 +249,34 @@ def load_prefs() -> dict:
     return {}
 
 
+def _prefs_lock():
+    """The lock around a change of the prefs file, or None when it stays
+    busy: the change is then written without it rather than dropped."""
+    path = os.path.join(os.path.dirname(_prefs_file()), "warmup-prefs.lock")
+    deadline = time.monotonic() + PREFS_LOCK_WAIT
+    while True:
+        handle = portable.lock(path)
+        if handle is not None or time.monotonic() >= deadline:
+            return handle
+        time.sleep(0.05)
+
+
 def save_prefs(*, paused=None, quiet=None, agy_mode=None) -> dict:
-    prefs = load_prefs()
-    if paused is not None:
-        prefs["paused"] = bool(paused)
-    if quiet is not None:
-        clean = str(quiet).strip()
-        prefs["quiet"] = "" if clean.lower() == "off" else clean
-    if agy_mode is not None:
-        prefs["agy"] = str(agy_mode).strip().lower()
     os.makedirs(os.path.dirname(_prefs_file()), exist_ok=True)
-    portable.write_json_atomic(_prefs_file(), prefs)
+    lock = _prefs_lock()
+    try:
+        prefs = load_prefs()
+        if paused is not None:
+            prefs["paused"] = bool(paused)
+        if quiet is not None:
+            clean = str(quiet).strip()
+            prefs["quiet"] = "" if clean.lower() == "off" else clean
+        if agy_mode is not None:
+            prefs["agy"] = str(agy_mode).strip().lower()
+        portable.write_json_atomic(_prefs_file(), prefs)
+    finally:
+        if lock is not None:
+            lock.close()
     return prefs
 
 
@@ -278,6 +305,14 @@ def effective_agy_mode(prefs: dict | None = None) -> str:
     return groups[0]
 
 
+def scheduled() -> bool | None:
+    """Whether the agent that runs this every 10 minutes is installed. None
+    off macOS, where the user's own crontab does it."""
+    if sys.platform != "darwin":
+        return None
+    return os.path.exists(os.path.expanduser(AGENT_PLIST))
+
+
 def status_payload(now=None) -> dict:
     now = now or datetime.now(timezone.utc)
     prefs = load_prefs()
@@ -298,6 +333,9 @@ def status_payload(now=None) -> dict:
     parts = ["Paused" if paused else "Active"]
     if not paused and quiet and warmup.in_quiet_hours(quiet, now):
         parts[0] = f"Quiet ({quiet})"
+    installed = scheduled()
+    if installed is False:
+        parts[0] = "Not installed"
     if attempts_today:
         noun = "ping" if attempts_today == 1 else "pings"
         parts.append(f"{attempts_today} {noun} today")
@@ -307,6 +345,7 @@ def status_payload(now=None) -> dict:
         "agy": agy_mode,
         "attemptsToday": attempts_today,
         "lastPingAt": last_ts,
+        "scheduled": installed,
         "summary": " · ".join(parts),
     }
 
@@ -391,23 +430,34 @@ def _ping_cwd() -> str:
         return CACHE_DIR
 
 
+def _names_model(proc) -> bool:
+    """Whether a failed haiku ping was refused because of its model."""
+    return bool(re.search("haiku|selected model",
+                          f"{proc.stderr or ''}\n{proc.stdout or ''}",
+                          re.IGNORECASE))
+
+
 def ping(account_number: int, claude: str) -> tuple[bool, str]:
     """One minimal message as the given account. (ok, detail)."""
     env = env_with_claude_on_path(claude)
     proc = None
     detail = ""
-    for extra in (["--model", "haiku"], []):  # haiku first, plain retry
+    # The default model only when haiku itself is refused: any other failure
+    # would repeat there and spend that model's weekly budget.
+    for extra in (["--model", "haiku"], []):
         try:
             # encoding pinned: on Windows text=True decodes with the ANSI
             # code page, and one non-cp1252 byte in cswap's output raised
             # out of here AFTER the attempt was recorded — cap consumed,
             # no failure recorded, no brake.
+            # Outside cswap.lane(): a ping can last minutes and would hold
+            # up a switch.
             proc = subprocess.run(ping_argv(account_number, extra),
                                   capture_output=True, text=True,
                                   encoding="utf-8", errors="replace",
                                   timeout=PING_TIMEOUT, env=env,
                                   cwd=_ping_cwd(),
-                                  **portable.no_window())
+                                  **portable.own_session())
         except subprocess.TimeoutExpired:
             return False, f"ping timed out after {PING_TIMEOUT}s"
         except OSError as exc:
@@ -416,6 +466,8 @@ def ping(account_number: int, claude: str) -> tuple[bool, str]:
             return True, "ok (haiku)" if extra else "ok"
         detail = (proc.stderr or proc.stdout or "").strip()[:160]
         if extra:
+            if not _names_model(proc):
+                break
             # Why the cheap model failed is worth a line before the plain
             # retry silently spends the default model's budget instead.
             log.warning("haiku ping failed (%s); retrying with the "
@@ -485,16 +537,48 @@ def _existing_identities(state: dict) -> set[str]:
     for day_map in state.get("days", {}).values():
         if isinstance(day_map, dict):
             keys.update(day_map.keys())
-    for section in ("last", "fail"):
+    for section in ("last", "fail", "skip"):
         entries = state.get(section, {})
         if isinstance(entries, dict):
             keys.update(entries.keys())
     return keys
 
 
+def _new_report() -> dict:
+    """What a pass did. `held`: why an idle window was left alone, or ""."""
+    return {"busy": False, "sent": 0, "failed": 0, "held": ""}
+
+
+def _note_skip(state: dict, report: dict, ident: str, label: str,
+               reason: str, idle: bool, reading: str = "",
+               always: bool = False) -> None:
+    if idle and not report["held"]:
+        report["held"] = reason
+    changed = warmup.new_skip_reason(state, ident, reason)
+    if changed:
+        save_state(state)
+    if changed or always:
+        log.info("skip %s: %s", label,
+                 f"{reason} ({reading})" if reading else reason)
+
+
+def _note_agy_error(state: dict, error: str) -> None:
+    """Log why `agy` could not be read, once until it changes or clears."""
+    if error == state.get("agyError", ""):
+        return
+    if error:
+        state["agyError"] = error
+        log.warning("agy read failed: %s", error)
+    else:
+        del state["agyError"]
+    save_state(state)
+
+
 def _run_agy_warmup(state: dict, now, *, quiet: str | None = None,
-                    agy_raw: str | None = None) -> tuple[int, list[str]]:
+                    agy_raw: str | None = None,
+                    report: dict | None = None) -> tuple[int, list[str]]:
     """Gate-checked warmup pass over the live AGY account's 5h buckets."""
+    report = _new_report() if report is None else report
     groups = warmup.agy_warmup_groups(agy_raw)
     if not agy.enabled() or not groups:
         return 0, []
@@ -502,12 +586,17 @@ def _run_agy_warmup(state: dict, now, *, quiet: str | None = None,
     if not binary:
         return 0, []
     try:
-        accts = agy.accounts(now, fresh=True)
+        # raw_resets: the idle rule and the log need the time agy sent.
+        accts = agy.accounts(now, fresh=True, raw_resets=True)
     except Exception as exc:
         log.warning("agy accounts fetch failed: %s", exc)
         return 0, []
+    error = agy.last_error()
+    _note_agy_error(state, error)
     account = next((a for a in accts if a.active and a.ok), None)
     if account is None:
+        if error and not report["held"]:
+            report["held"] = "no usage data"
         return 0, []
 
     failures = 0
@@ -519,13 +608,17 @@ def _run_agy_warmup(state: dict, now, *, quiet: str | None = None,
         ok, reason = warmup.should_warm_agy(
             account, group, now, state, fetched_at, quiet=quiet)
         if not ok:
-            log.info("skip agy %s (%s): %s", account.email, group, reason)
+            _note_skip(state, report, ident, f"agy {account.email} ({group})",
+                       reason, warmup.agy_window_idle(account, group, now),
+                       reading=warmup.agy_reading(account, group),
+                       always=warmup.agy_window_late(state, ident, now))
             continue
         warmup.record_attempt(state, ident, now)
         save_state(state)
         sent, detail = ping_agy(group, binary)
         if not sent:
             failures += 1
+            report["failed"] += 1
             streak = warmup.record_failure(state, ident, now)
             save_state(state)
             log.error("warmup agy %s (%s) failed: %s",
@@ -539,6 +632,7 @@ def _run_agy_warmup(state: dict, now, *, quiet: str | None = None,
                     f"agy {account.email} ({group}): {streak} failures "
                     "in a row — paused until tomorrow (see warmup.log)")
             continue
+        report["sent"] += 1
         warmup.record_success(state, ident)
         save_state(state)
         log.info("pinged agy %s (%s) (%s) — window verified on the next run",
@@ -546,7 +640,11 @@ def _run_agy_warmup(state: dict, now, *, quiet: str | None = None,
     return failures, known_identities
 
 
-def run_once(*, manual: bool = False) -> int:
+def run_once(*, manual: bool = False, report: dict | None = None) -> int:
+    """One pass; 0, or 1 when something failed. `report`, when given, is
+    filled in with what the pass did (see _new_report)."""
+    report = {} if report is None else report
+    report.update(_new_report())
     os.makedirs(CACHE_DIR, exist_ok=True)
     portable.setup_log(LOG_FILE)
     prefs = load_prefs()
@@ -562,6 +660,7 @@ def run_once(*, manual: bool = False) -> int:
     lock = portable.lock(LOCK_FILE)
     if lock is None:
         log.info("another warmup run is in progress; skipping")
+        report["busy"] = True
         return 0
 
     state = load_state()
@@ -592,6 +691,9 @@ def run_once(*, manual: bool = False) -> int:
             claude_failed = True
         else:
             now = datetime.now(timezone.utc)
+            session_safe = engine.keeps_session_tokens()
+            if snap.accounts and not any(a.ok for a in snap.accounts):
+                report["held"] = "no usage data"
             claude_idents = [account_identity(a.email, a.org_uuid)
                              for a in snap.accounts]
             for account in snap.accounts:
@@ -602,18 +704,20 @@ def run_once(*, manual: bool = False) -> int:
                 # accounts whose 5h window was hours old.
                 ok, reason = warmup.should_warm(
                     account, now, state, warmup.parse_iso(account.fetched_at),
-                    quiet=quiet_override)
-                if not ok:
-                    log.info("skip #%s %s: %s",
-                             account.number, account.email, reason)
-                    continue
+                    quiet=quiet_override, session_safe=session_safe)
                 ident = account_identity(account.email, account.org_uuid)
+                if not ok:
+                    _note_skip(state, report, ident,
+                               f"#{account.number} {account.email}", reason,
+                               warmup.window_idle(account, now))
+                    continue
                 warmup.record_attempt(state, ident, now)
                 # persist BEFORE the ping: a crash must not re-ping
                 save_state(state)
                 sent, detail = ping(account.number, claude)
                 if not sent:
                     failures += 1
+                    report["failed"] += 1
                     streak = warmup.record_failure(state, ident, now)
                     save_state(state)
                     log.error("warmup #%s %s failed: %s",
@@ -630,6 +734,7 @@ def run_once(*, manual: bool = False) -> int:
                             f"{account.email}: {streak} failures in a row — "
                             "paused until tomorrow (see warmup.log)")
                     continue
+                report["sent"] += 1
                 warmup.record_success(state, ident)
                 save_state(state)
                 # No immediate re-fetch "verification": cswap serves rows
@@ -644,7 +749,8 @@ def run_once(*, manual: bool = False) -> int:
 
     now = datetime.now(timezone.utc)
     agy_failures, agy_idents = _run_agy_warmup(
-        state, now, quiet=quiet_override, agy_raw=agy_override)
+        state, now, quiet=quiet_override, agy_raw=agy_override,
+        report=report)
 
     if claude_idents is not None or agy_idents:
         existing = _existing_identities(state)

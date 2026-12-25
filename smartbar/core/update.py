@@ -42,6 +42,8 @@ REF_ABBREV = 7                     # git's own default abbreviation
 # change on re-install), then the updater's own agent last.
 APPLY_ORDER = ("macos_swift", "macos_python", "linux", "windows", "warmup",
                "update_agent")
+#: Helpers beside the app: one that fails must not undo a good app update.
+SIDE_AGENTS = ("warmup", "update_agent")
 INSTALLERS = {
     "macos_swift": "install/macos-swift.sh",
     "macos_python": "install/macos.sh",

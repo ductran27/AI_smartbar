@@ -13,18 +13,24 @@ from .reset_countdown_format import parse_iso, remaining_text
 # One usage window = one notification. The API re-stamps resets_at with
 # fresh sub-second (sometimes ±1 s) values on every real fetch, so the raw
 # string is NOT a stable window identity — keyed on it, a ≥90% account
-# re-notified every fetch until the window closed. A 5-minute bucket of the
-# parsed timestamp absorbs the observed drift (a 1-minute bucket still
-# straddles 16:59:59 → 17:00:00); real windows are hours apart.
-WINDOW_BUCKET_S = 300
+# re-notified every fetch until the window closed. Stamps this close name the
+# same window; real windows are hours apart.
+WINDOW_TOLERANCE_S = 300
+
+# Points below the threshold before the same window can alert again: readings
+# that alternate around the line (89, 90, 89, 90) are one crossing.
+REARM_MARGIN = 2
 
 
-def window_identity(resets_at: str):
-    """A stable identity for the usage window `resets_at` names."""
-    parsed = parse_iso(resets_at or "")
-    if parsed is None:
-        return resets_at            # unparseable → raw string, old behaviour
-    return round(parsed.timestamp() / WINDOW_BUCKET_S)
+def same_window(fired_at, resets_at: str) -> bool:
+    """Whether two resets_at stamps name the same usage window. `fired_at`
+    is None when nothing has fired yet."""
+    if fired_at is None:
+        return False
+    first, second = parse_iso(fired_at), parse_iso(resets_at)
+    if first is None or second is None:
+        return fired_at == resets_at
+    return abs((first - second).total_seconds()) < WINDOW_TOLERANCE_S
 
 
 @dataclass
@@ -35,7 +41,7 @@ class Alert:
 
 class AlertManager:
     def __init__(self):
-        self._fired = {}  # (account_number, metric_key) or (provider, email, metric_key) -> window identity
+        self._fired = {}  # (account_number, metric_key) or (provider, email, metric_key) -> resets_at at fire time
 
     def check(self, snapshot):
         alerts = []
@@ -45,12 +51,11 @@ class AlertManager:
             for metric in account.metrics:
                 key = (account.number, metric.key)
                 if metric.pct >= threshold:
-                    window = window_identity(metric.resets_at)
-                    if self._fired.get(key) == window:
+                    if same_window(self._fired.get(key), metric.resets_at):
                         continue  # already fired for this window
-                    self._fired[key] = window
+                    self._fired[key] = metric.resets_at
                     alerts.append(self._build(snapshot, metric))
-                else:
+                elif metric.pct < threshold - REARM_MARGIN:
                     self._fired.pop(key, None)  # re-arm after reset
         openai_account = next(
             (a for a in (getattr(snapshot, "openai", None) or []) if a.active and a.ok),
@@ -60,12 +65,11 @@ class AlertManager:
             for metric in openai_account.metrics:
                 key = ("openai", openai_account.email, metric.key)
                 if metric.pct >= threshold:
-                    window = window_identity(metric.resets_at)
-                    if self._fired.get(key) == window:
+                    if same_window(self._fired.get(key), metric.resets_at):
                         continue  # already fired for this window
-                    self._fired[key] = window
+                    self._fired[key] = metric.resets_at
                     alerts.append(self._build_openai(openai_account, metric))
-                else:
+                elif metric.pct < threshold - REARM_MARGIN:
                     self._fired.pop(key, None)  # re-arm after reset
         agy_account = next(
             (a for a in (getattr(snapshot, "agy", None) or []) if a.active and a.ok),
@@ -76,12 +80,11 @@ class AlertManager:
             for metric in agy_account.metrics:
                 key = ("agy", agy_account.email, metric.key)
                 if metric.pct >= threshold:
-                    window = window_identity(metric.resets_at)
-                    if self._fired.get(key) == window:
+                    if same_window(self._fired.get(key), metric.resets_at):
                         continue  # already fired for this window
-                    self._fired[key] = window
+                    self._fired[key] = metric.resets_at
                     alerts.append(self._build_agy(agy_account, metric, agy_list, threshold))
-                else:
+                elif metric.pct < threshold - REARM_MARGIN:
                     self._fired.pop(key, None)  # re-arm after reset
         return alerts
 
@@ -144,14 +147,4 @@ class AlertManager:
                 lines.append(f"Best switch: {best.email} ({used_pct(w.pct)}% used)")
             else:
                 lines.append(f"Best switch: {best.email}")
-        return Alert(title=title, body="\n".join(lines))
-
-    def _build_openai(self, account, metric):
-        title = f"OpenAI: {metric.label} — {used_pct(metric.pct)}% used"
-        lines = []
-        countdown = remaining_text(metric.resets_at) or metric.countdown
-        if countdown:
-            lines.append(f"Resets in {countdown}.")
-        if account.email:
-            lines.append(f"Account: {account.email}")
         return Alert(title=title, body="\n".join(lines))

@@ -118,6 +118,53 @@ class TestPlansByAccount(unittest.TestCase):
         self.assertEqual(self.plans()["a@x.com"], "20x")
 
 
+class TestBackupDir(unittest.TestCase):
+    """The folder rule of claude-swap's paths.get_backup_root()."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+
+    def backup_dir(self, platform, **env):
+        env = dict({"HOME": str(self.home), "USERPROFILE": str(self.home),
+                    "SMARTBAR_CSWAP_BACKUP_DIR": "", "XDG_DATA_HOME": ""},
+                   **env)
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(plan.sys, "platform", platform):
+            return Path(plan.backup_dir())
+
+    def test_linux_uses_the_xdg_data_folder(self):
+        self.assertEqual(self.backup_dir("linux"),
+                         self.home / ".local" / "share" / "claude-swap")
+        data = self.home / "data"
+        self.assertEqual(self.backup_dir("linux", XDG_DATA_HOME=str(data)),
+                         data / "claude-swap")
+        self.assertEqual(self.backup_dir("linux", XDG_DATA_HOME="~/data"),
+                         data / "claude-swap")
+
+    def test_a_relative_xdg_folder_is_ignored(self):
+        self.assertEqual(self.backup_dir("linux", XDG_DATA_HOME="data"),
+                         self.home / ".local" / "share" / "claude-swap")
+
+    def test_linux_keeps_an_older_folder_that_was_not_moved_yet(self):
+        legacy = self.home / ".claude-swap-backup"
+        legacy.mkdir()
+        self.assertEqual(self.backup_dir("linux"), legacy)
+
+    def test_macos_and_windows_use_the_home_folder(self):
+        for platform in ("darwin", "win32"):
+            self.assertEqual(
+                self.backup_dir(platform, XDG_DATA_HOME=str(self.home / "d")),
+                self.home / ".claude-swap-backup")
+
+    def test_the_override_wins_everywhere(self):
+        mine = self.home / "mine"
+        for platform in ("linux", "darwin"):
+            self.assertEqual(self.backup_dir(
+                platform, SMARTBAR_CSWAP_BACKUP_DIR=str(mine)), mine)
+
+
 def _account(email="a@x.com", plan_label="", devices=0, org_uuid=""):
     acct = model.Account(number=1, email=email, org_uuid=org_uuid)
     acct.plan = plan_label

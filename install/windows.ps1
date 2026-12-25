@@ -297,6 +297,21 @@ try {
 }
 if ($intervalMinutes -lt 1) { $intervalMinutes = 1 }
 
+# ------------------------------------------------------------- engine
+
+# An old claude-swap can lose logins. Only a warning: the updater re-runs this
+# script and rolls the whole release back when it fails.
+try {
+    $engineNotice = (& $VenvPython -c ('import sys; sys.path.insert(0, sys.argv[1]); ' +
+        'from smartbar.core import engine; print(engine.notice())') $Repo |
+        Out-String).Trim()
+    if ($engineNotice) {
+        Write-Warning "${engineNotice}: $VenvPython $Launcher --update-engine"
+    }
+} catch {
+    Write-Warning "could not check the claude-swap version: $_"
+}
+
 # ------------------------------------------------------------- updater
 
 function Install-Updater {

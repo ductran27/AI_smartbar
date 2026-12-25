@@ -30,15 +30,10 @@ What is pinned here, and why:
      swallows a failing call so it can never abort whatever the caller
      does next.
   5. _rebuild_menu turns controller state (accounts, openai, update_pending
-     /update_blocked, the check row, a sticky switch_error) into the right
+     /update_blocked, the check row, a sticky action_error) into the right
      rumps.MenuItem rows with the right callback-or-None.
-  6. The switch flow (_make_switch/_apply_switch_error) is DELIBERATELY
-     NOT routed through TrayController.on_switch/_set_action_error — see
-     menubar.py's own module docstring for the blocker this hits (that
-     shared path neither notifies nor rebuilds the menu, which this
-     front-end's panel-less UI depends on for a failure to be visible at
-     all). Covered here in full, since nothing in test_tray_controller.py
-     exercises it.
+  6. A failed switch is visible: this front-end has no panel, so the menu
+     row and the notification are all there is.
 
 Deliberately NOT covered here (pinned once in tests/test_tray_controller.py
 instead): the generation guard, _apply_snapshot/_apply_error's field
@@ -481,94 +476,64 @@ class TestMenuConstruction(MenubarTestCase):
         self.assertIn("⏻ Quit", titles)
 
 
-# --- the switch flow: deliberately host-owned, not on TrayController ---------
+# --- the switch flow -------------------------------------------------------
 
 class TestSwitchFailureIsNoLongerSilent(MenubarTestCase):
-    """_make_switch/_apply_switch_error stay host-owned rather than routing
-    through TrayController.on_switch/_set_action_error -- see menubar.py's
-    own module docstring for why (that shared path neither notifies nor
-    rebuilds the menu, which this front-end's panel-less UI needs for a
-    failure to be visible at all). Mirrors UsageStore.swift's sticky
-    switchError -- cleared only when a switch is attempted again, not by
-    the next periodic refresh -- because that refresh is the one thing
-    that must NOT erase the very error it is about to redraw around.
-    """
+    """The menu is the whole UI here, so a failure needs its row and a
+    notification, and stays until the next attempt."""
 
-    def _run_switch(self, app, number, thread):
-        """Drive _make_switch's callback and its worker synchronously."""
-        app._make_switch(number)(None)
-        thread.call_args.kwargs["target"]()
+    def switch(self, error=None):
+        app = self.build()
+        app.controller.snapshot = snapshot()
+        with mock.patch.object(self.tc.threading, "Thread") as thread, \
+             mock.patch.object(self.tc.cswap, "switch", side_effect=error), \
+             mock.patch.object(app.controller, "_start_fetch") as start_fetch:
+            app._make_switch(2)(None)
+            thread.call_args.kwargs["target"]()
+            app._drain_ui(None)
+        start_fetch.assert_called_once()
+        return app
+
+    def setUp(self):
+        super().setUp()
+        from smartbar.core import tray_controller
+        self.tc = tray_controller
 
     def test_a_failed_switch_sets_a_sticky_row_and_notifies(self):
-        app = self.build()
-        with mock.patch.object(self.menubar.threading, "Thread") as thread, \
-             mock.patch.object(self.menubar.cswap, "switch",
-                               side_effect=self.menubar.cswap.CswapError("in use")), \
-             mock.patch.object(app.controller, "_start_fetch"):
-            self._run_switch(app, 2, thread)
-            # Not applied yet: the failure crossed back through
-            # call_on_ui_thread, same as every other worker -> UI handoff.
-            self.assertEqual(app.switch_error, "")
-            app._drain_ui(None)
-        self.assertEqual(app.switch_error, "Switch failed: in use")
-        self.rumps.notification.assert_called_once()
-        title, subtitle, body = self.rumps.notification.call_args.args
-        self.assertEqual(title, "AI smartbar")
-        self.assertIn("in use", body)
-
-    def test_the_sticky_row_sits_above_the_account_list(self):
-        """Closest rumps analogue to switchError's slot in PopoverView.swift,
-        which sits above the account list -- this text menu has no header
-        row to place it under."""
-        app = self.build()
-        app.switch_error = "Switch failed: in use"
-        app.controller.snapshot = snapshot()
-        app._rebuild_menu()
+        app = self.switch(self.tc.cswap.CswapError("in use"))
         self.assertEqual(app.menu[0].title, "✕ Switch failed: in use")
-
-    def test_a_new_switch_attempt_clears_the_previous_sticky_error(self):
-        """The clear happens the instant the row is clicked (main thread),
-        before the worker even starts -- the optimistic clear UsageStore
-        does in switchTo's `switchError = nil`, ahead of its own Task."""
-        app = self.build()
-        app.switch_error = "Switch failed: in use"
-        with mock.patch.object(self.menubar.threading, "Thread"), \
-             mock.patch.object(self.menubar.cswap, "switch"):
-            app._make_switch(2)(None)
-        self.assertEqual(app.switch_error, "")
+        self.rumps.notification.assert_called_once()
+        self.assertIn("in use", self.rumps.notification.call_args.args[2])
 
     def test_a_successful_switch_never_notifies(self):
-        app = self.build()
-        with mock.patch.object(self.menubar.threading, "Thread") as thread, \
-             mock.patch.object(self.menubar.cswap, "switch"), \
-             mock.patch.object(app.controller, "_start_fetch"):
-            self._run_switch(app, 2, thread)
-            app._drain_ui(None)
-        self.assertEqual(app.switch_error, "")
+        app = self.switch()
+        self.assertEqual(app.controller.action_error, "")
         self.rumps.notification.assert_not_called()
 
-    def test_every_attempt_refetches_win_or_lose(self):
-        """TrayController._start_fetch is safe from any thread (see its
-        own docstring) -- called directly from the worker, unlike the old
-        code's marshal-then-_tick indirection, with the same end result:
-        a new fetch generation either way."""
+    def test_why_a_login_is_not_stored_is_shown(self):
         app = self.build()
-        with mock.patch.object(self.menubar.threading, "Thread") as thread, \
-             mock.patch.object(self.menubar.cswap, "switch",
-                               side_effect=self.menubar.cswap.CswapError("in use")), \
-             mock.patch.object(app.controller, "_start_fetch") as start_fetch:
-            self._run_switch(app, 2, thread)
-        start_fetch.assert_called_once_with()
+        app.controller.snapshot = snapshot()
+        app.controller.capture_error = "could not check it. Sign in again if this stays"
+        app._rebuild_menu()
+        self.assertEqual(app.menu[0].title,
+                         "✕ could not check it. Sign in again if this stays")
 
     def test_the_failure_wording_matches_the_swift_store_word_for_word(self):
-        """A reworded message in one front-end and not the other is drift a
-        reader would never notice."""
-        with open(SWIFT_STORE_PATH, encoding="utf-8") as handle:
-            swift = handle.read()
-        self.assertIn('"Switch failed: \\(failure)"', swift)
-        with open(self.menubar.__file__, encoding="utf-8") as handle:
-            mac = handle.read()
-        self.assertIn('f"Switch failed: {message}"', mac)
+        path = os.path.join(os.path.dirname(os.path.dirname(smartbar.__file__)),
+                            "macos-swift", "Sources", "AISmartbar",
+                            "UsageStore.swift")
+        with open(path, encoding="utf-8") as handle:
+            self.assertIn('"Switch failed: \\(failure)"', handle.read())
+
+    def test_an_old_engine_gets_an_update_row(self):
+        app = self.build()
+        app.controller.engine_notice = "Update claude-swap 0.22.0 to 1.8.0"
+        app._rebuild_menu()
+        row = next(item for item in app.menu
+                   if item is not None and item.title.startswith("Update claude"))
+        with mock.patch.object(app.controller, "update_engine") as update:
+            row.callback(None)
+        update.assert_called_once()
 
 
 if __name__ == "__main__":

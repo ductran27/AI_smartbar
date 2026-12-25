@@ -136,6 +136,7 @@ class TestTrayControllerParity(unittest.TestCase):
         )
         self.ctrl.snapshot = snap
         self.ctrl.set_status_provider(tray_prefs.LOWEST_QUOTA)
+        self.host.drain()
         states, _ = self.host.icon_calls[-1]
         self.assertEqual(len(states), 2)
         title = self.host.title_calls[-1]

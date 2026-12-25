@@ -1,6 +1,8 @@
 """core/reset_forecast.py: the OpenAI tab's "Tibo reset" line."""
+import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -41,6 +43,14 @@ class TestDisplay(_UtcClock):
         self.assertIn("between 03:00 and 06:00.",
                       rf.display(DATA, NOW, hour24=True)["detail"])
 
+    def test_a_half_hour_time_zone_keeps_its_minutes(self):
+        with mock.patch.dict(os.environ, {"TZ": "Asia/Kolkata"}):
+            time.tzset()
+            self.assertEqual(rf._clock(9, NOW, hour24=False), "2:30 PM")
+            self.assertEqual(rf._clock(9, NOW, hour24=True), "14:30")
+        time.tzset()
+        self.assertEqual(rf._clock(9, NOW, hour24=False), "9 AM")
+
     def test_old_resets_read_in_days(self):
         data = dict(DATA, lastResetAt="2026-12-15T12:00:00Z")
         self.assertIn("Last reset 5d ago.", rf.display(data, NOW)["detail"])
@@ -56,6 +66,13 @@ class TestDisplay(_UtcClock):
         self.assertIsNone(rf.display({"within24h": 5}, NOW))
         self.assertIsNone(rf.display({"within24h": "x", "within48h": 1}, NOW))
         self.assertIsNone(rf.display({"within24h": 140, "within48h": 1}, NOW))
+        self.assertIsNone(rf.display({"within24h": float("inf"),
+                                      "within48h": 1}, NOW))
+
+    def test_an_infinite_hour_drops_the_window_only(self):
+        data = dict(DATA, timeWindow={"timezone": "UTC", "endHour": 6,
+                                      "startHour": float("inf")})
+        self.assertNotIn("between", rf.display(data, NOW)["detail"])
 
 
 class TestCurrent(_UtcClock):
@@ -90,6 +107,34 @@ class TestCurrent(_UtcClock):
     def test_never_fetched_means_no_line(self):
         self.fetch.side_effect = ValueError("bad json")
         self.assertIsNone(rf.current(NOW, self.fetch))
+
+    def test_a_fetch_that_never_ends_does_not_hold_the_caller(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.fetch.side_effect = lambda: release.wait(30)
+        with mock.patch.object(rf, "DEADLINE", 0.05):
+            started = time.monotonic()
+            self.assertIsNone(rf.current(NOW, self.fetch))
+            self.assertLess(time.monotonic() - started, 5)
+            rf.current(NOW + timedelta(minutes=2), self.fetch)
+        self.assertEqual(self.fetch.call_count, 1)
+
+    def test_a_try_is_recorded_before_the_request(self):
+        # A helper killed while it waits must not ask again on every poll.
+        def fetch():
+            with open(rf._cache_path(), encoding="utf-8") as handle:
+                self.assertEqual(json.load(handle)["checkedAt"],
+                                 "2026-12-20T12:00:00Z")
+            return DATA
+        self.assertIsNotNone(rf.current(NOW, fetch))
+
+    def test_an_odd_cache_or_answer_never_raises(self):
+        with open(rf._cache_path(), "w", encoding="utf-8") as handle:
+            json.dump({"checkedAt": 5, "fetchedAt": ["x"], "data": 1}, handle)
+        self.assertIsNotNone(rf.current(NOW, self.fetch))
+        with mock.patch.object(rf, "display", side_effect=OverflowError), \
+                self.assertLogs(rf.log, "WARNING"):
+            self.assertIsNone(rf.current(NOW, self.fetch))
 
     def test_off_switch_skips_the_network(self):
         with mock.patch.dict(os.environ, {"SMARTBAR_OPENAI_FORECAST": "off"}):

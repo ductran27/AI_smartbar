@@ -17,7 +17,11 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from smartbar.core.reset_countdown_format import parse_iso, remaining_text
+from smartbar.core.reset_countdown_format import (
+    parse_iso,
+    prefers_24_hour_clock,
+    remaining_text,
+)
 
 DEFAULT_YELLOW_USED = 50.0
 DEFAULT_LOW_USED = 75.0
@@ -46,11 +50,17 @@ RGB_LIGHT = {"green": (0.086, 0.580, 0.396), "yellow": (0.706, 0.463, 0.043),
 # cswap usageStatus values other than "ok", mapped to the short explanation
 # UIs put on the account's card/row (instead of a bare "No usage data").
 STATE_TEXT = {
+    # Set by the app, not by cswap: a login was just noticed and `cswap add`
+    # is storing it.
+    "capturing": "Signed in. Loading usage…",
     "relogin_required": "Re-login required — sign in as this account in Claude Code once",
     "token_expired": "Token expired — Claude Code refreshes it on next use",
     "keychain_unavailable": "Keychain locked — credentials unreadable",
     "no_credentials": "No stored credentials",
     "api_key": "API-key account — no subscription usage",
+    # The usage read failed; state_text adds why and when it is tried again.
+    "unavailable": "Usage not available",
+    "foreign_credential": "Claude Code is using another account's login",
     # OpenAI provider only (core/codex.py): a remembered ChatGPT login that
     # is no longer the live one. Its numbers are read-only leftovers.
     "signed_out": "Signed out — usage from its last session",
@@ -141,6 +151,19 @@ class Account:
     # Anything asking "how old is this reading" (warmup's staleness gate)
     # must use the account's own stamp, never a snapshot-wide one.
     fetched_at: str = ""
+    # The last reading of an account whose newest usage read failed, and when
+    # it was taken. Kept apart from `metrics` so that only the card shows it:
+    # alerts, best switch, the icon and warm-up must not act on old figures.
+    last_good: list = field(default_factory=list)
+    last_good_at: str = ""
+    usage_error: str = ""    # why the read failed ("http-429", "timeout")
+    retry_at: str = ""       # when cswap reads the usage again
+    disabled: bool = False   # held out of rotation in cswap
+    warning: str = ""        # cswap thinks two slots hold one login
+    # Limit resets the provider lets the user keep for later (None: unknown),
+    # and when the first of them ends.
+    saved_resets: int | None = None
+    saved_resets_until: str = ""
 
 
 @dataclass
@@ -161,6 +184,7 @@ class Snapshot:
     openai: list = field(default_factory=list)
     # The OpenAI tab's "Tibo reset" line (core/reset_forecast.display), or None.
     openai_forecast: dict | None = None
+    openai_error: str = ""        # why the last read of these accounts failed
     agy: list = field(default_factory=list)
     agy_error: str = ""
 
@@ -323,7 +347,37 @@ def pill_states(account):
     return states
 
 
-OPENAI_IDLE_TEXT = "No Codex usage since this sign-in yet"
+def clock_text(stamp: str, hour24=None) -> str:
+    """"2:02 PM" (or "14:02") in local time from an ISO stamp, or ""."""
+    parsed = parse_iso(stamp)
+    if parsed is None:
+        return ""
+    local = parsed.astimezone()
+    if hour24 is None:
+        hour24 = prefers_24_hour_clock()
+    if hour24:
+        return local.strftime("%H:%M")
+    return local.strftime("%I:%M %p").lstrip("0")
+
+
+def saved_resets_text(account, now=None) -> str:
+    """"1 saved reset, use by 3 Jan", or "" without any. Once that date has
+    passed the count is an old one, so nothing is said."""
+    count = account.saved_resets or 0
+    if count < 1:
+        return ""
+    text = "1 saved reset" if count == 1 else f"{count} saved resets"
+    until = parse_iso(account.saved_resets_until)
+    if until is None:
+        return text
+    if until <= (now or datetime.now(timezone.utc)):
+        return ""
+    local = until.astimezone()
+    return (f"{text}, {'use by' if count == 1 else 'first ends'} "
+            f"{local.day} {local:%b}")
+
+
+OPENAI_IDLE_TEXT = "No Codex limits reported yet"
 AGY_IDLE_TEXT = "No Gemini usage data yet"
 
 
@@ -333,8 +387,8 @@ def state_text(account) -> str:
         if account.metrics:
             return ""
         # The live ChatGPT login before its first Codex request since
-        # sign-in: codex.py rightly hides older (possibly another
-        # account's) traffic, so say why the card is empty.
+        # sign-in (codex.py rightly hides older, possibly another account's,
+        # traffic), or a plan that reports no windows at all.
         if account.provider == "openai":
             return OPENAI_IDLE_TEXT
         if account.provider == "agy":
@@ -344,7 +398,86 @@ def state_text(account) -> str:
         # Every window it had has reset (or it never used Codex here), so
         # "usage from its last session" would point at nothing.
         return "Signed out — no usage left to show"
-    return STATE_TEXT.get(account.status, "No usage data")
+    text = STATE_TEXT.get(account.status, "No usage data")
+    if account.status == "unavailable":
+        if account.usage_error == "http-429":
+            text = "Rate limited"
+        retry = clock_text(account.retry_at)
+        if retry:
+            text += f". Retry at {retry}"
+    return text
+
+
+def old_metrics(account, now=None) -> list:
+    """The last reading to draw on a card that has no current one.
+
+    Without the windows that have reset since: their figure is wrong now,
+    not only old.
+    """
+    if account.metrics:
+        return []
+    now = now or datetime.now(timezone.utc)
+    rows = []
+    for metric in account.last_good:
+        resets = parse_iso(metric.resets_at)
+        if resets is None or resets > now:
+            rows.append(metric)
+    return rows
+
+
+def signed_out(account) -> bool:
+    """True for a remembered login that can only be looked at. Its card says
+    so in a chip, where the active card says ACTIVE."""
+    return (account.status == "signed_out" and not account.active
+            and not account.switchable)
+
+
+def read_age(read_at: str, now=None) -> str:
+    """"Read 3h 5m ago", or "" for an unknown time."""
+    then = parse_iso(read_at)
+    if then is None:
+        return ""
+    now = now or datetime.now(timezone.utc)
+    return f"Read {remaining_text(now.isoformat(), then)} ago"
+
+
+def card_text(account, now=None, capture_error="") -> str:
+    """The line on a card without a current reading: its state, and the age
+    of the old bars under it. `capture_error` is why the login in use could
+    not be stored; it replaces "sign in again" on the card of that login,
+    where the user has just signed in."""
+    if capture_error and account.active and switch_blocked(account):
+        text = f"Login not saved: {capture_error}"
+    elif signed_out(account):
+        text = "No usage left to show"
+    else:
+        text = state_text(account) or "No usage data"
+    age = read_age(account.last_good_at, now)
+    if age and old_metrics(account, now):
+        end = "" if text.endswith(("…", ".")) else "."
+        text += f"{end} {age}"
+    return text
+
+
+def keep_last_good(snapshot, previous) -> None:
+    """Give each account without a reading the last one it had.
+
+    Newer engines send it themselves (lastGoodUsage); this covers the older
+    ones, for as long as the app runs.
+    """
+    if previous is None:
+        return
+    before = {account_identity(a.email, a.org_uuid): a
+              for a in previous.accounts}
+    for account in snapshot.accounts:
+        old = before.get(account_identity(account.email, account.org_uuid))
+        if old is None or account.metrics or account.last_good:
+            continue
+        if old.metrics and old.fetched_at:
+            account.last_good, account.last_good_at = old.metrics, old.fetched_at
+        else:
+            account.last_good = old.last_good
+            account.last_good_at = old.last_good_at
 
 
 def dot_style(account) -> str:
@@ -373,6 +506,12 @@ def switch_blocked(account) -> bool:
     return account.status in DEAD_CREDENTIAL_STATUSES
 
 
+def needs_restore(account) -> bool:
+    """True when Claude Code holds another account's login under this one's
+    name. Switching to this same slot puts its own login back."""
+    return account.active and account.status == "foreign_credential"
+
+
 def needs_registration(snapshot) -> bool:
     """True when cswap answered but no slot matches the live login.
 
@@ -395,10 +534,30 @@ def needs_recapture(snapshot) -> bool:
     return account is not None and switch_blocked(account)
 
 
+def mark_capturing(snapshot, login=None) -> None:
+    """Show the login that `cswap add` is about to store as loading.
+
+    Without it the panel tells a user who has just signed in to sign in
+    again (a dead stored copy), or shows nothing at all (no slot yet).
+    `login` is the login_watch.Login in place, when it could be read.
+    """
+    account = snapshot.active_account
+    if account is not None:
+        account.status = "capturing"
+    elif login is not None and login.email:
+        snapshot.accounts.append(Account(
+            number=0, email=login.email, org_uuid=login.org_uuid,
+            active=True, ok=False, status="capturing"))
+        snapshot.fetched_at = ""    # it has no reading; the others' is not its
+
+
 def best_switch(snapshot):
-    """Among non-active accounts with data, the one with most headroom."""
+    """Among non-active accounts with data, the one with most headroom, or
+    None when each of them is used up or held out of rotation."""
+    limit = red_threshold()
     candidates = [a for a in snapshot.accounts
-                  if not a.active and a.ok and a.metrics and not switch_blocked(a)]
+                  if not a.active and a.ok and a.metrics and not a.disabled
+                  and not switch_blocked(a) and worst(a).pct < limit]
     if not candidates:
         return None
     return min(candidates, key=lambda a: worst(a).pct)
@@ -537,17 +696,21 @@ def _menu_bar_metric(account, source: str):
 
     Prefers an exact key match (`5h`, `7d` — Claude and OpenAI), and falls
     back to the first non-scoped grouped key ending in `:<source>` (e.g.
-    `gemini:5h`, `gemini:7d` for Gemini/AGY).
+    `gemini:5h`, `gemini:7d` for Gemini/AGY). An account without a 5 hour
+    window reads its weekly one instead.
     """
     exact = next((m for m in account.metrics if m.key == source), None)
     if exact is not None:
         return exact
     suffix = f":{source}"
-    return next(
+    grouped = next(
         (m for m in account.metrics
          if not m.key.startswith("scoped:") and m.key.endswith(suffix)),
         None,
     )
+    if grouped is None and source == "5h":
+        return _menu_bar_metric(account, "7d")
+    return grouped
 
 
 def menu_bar_label(account, mode: str, source: str, now=None) -> str:
@@ -555,8 +718,8 @@ def menu_bar_label(account, mode: str, source: str, now=None) -> str:
 
     OFF by default: the feature only shows text when the user opts in, and
     even then this returns "" (draw the icon alone) whenever there is nothing
-    honest to show — no active account, or the chosen window is absent from
-    this account's data.
+    honest to show — no active account, or an account without any window to
+    read (see _menu_bar_metric).
 
     `mode` says WHAT to show — the budget still left ("percentLeft", e.g.
     "58%") or how long until the window refills ("reset", e.g. "1h 47m").

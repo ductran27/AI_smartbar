@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -26,23 +27,33 @@ def _jwt(claims) -> str:
     return f"{_b64({'alg': 'RS256'})}.{_b64(claims)}.junksig"
 
 
-def _write_auth(home: Path, email="a@x.com", plan="pro", mode="chatgpt"):
-    claims = {"email": email,
-              "https://api.openai.com/auth": {"chatgpt_plan_type": plan}}
+def _write_auth(home: Path, email="a@x.com", plan="pro", mode="chatgpt",
+                workspace=""):
+    labels = {"chatgpt_plan_type": plan}
+    if workspace:
+        labels["chatgpt_account_id"] = workspace
+    _write_claims(home, {"email": email,
+                         "https://api.openai.com/auth": labels}, mode)
+
+
+def _write_claims(home: Path, claims, mode="chatgpt"):
     body = {"auth_mode": mode, "tokens": {"id_token": _jwt(claims)}}
     (home / "auth.json").write_text(json.dumps(body))
 
 
 class TestPlanLabel(unittest.TestCase):
     def test_known_plans_map_to_display_names(self):
-        for raw, label in (("free", "Free"), ("plus", "Plus"), ("pro", "Pro"),
-                           ("prolite", "Pro Lite"), ("team", "Team"),
-                           ("enterprise", "Enterprise"), ("edu", "Edu"),
+        for raw, label in (("free", "Free"), ("plus", "Plus"),
+                           ("pro", "Pro (More)"), ("prolite", "Pro"),
+                           ("promax", "Pro (Max)"), ("team", "Team"),
+                           ("enterprise", "Enterprise"), ("hc", "Enterprise"),
+                           ("edu", "Edu"), ("education", "Edu"),
                            ("business", "Business")):
             self.assertEqual(codex.plan_label(raw), label)
 
     def test_unknown_plans_title_case_and_empty_means_no_badge(self):
         self.assertEqual(codex.plan_label("plusplus"), "Plusplus")
+        self.assertEqual(codex.plan_label("edu_plus"), "Edu Plus")
         self.assertEqual(codex.plan_label(""), "")
         self.assertEqual(codex.plan_label(None), "")
 
@@ -59,7 +70,7 @@ class _CodexHome(unittest.TestCase):
         patch = mock.patch.dict(os.environ, {
             "SMARTBAR_CODEX_HOME": str(self.home),
             "SMARTBAR_CACHE_DIR": str(self.cache),
-            "SMARTBAR_OPENAI_FORECAST": "off"})
+            "SMARTBAR_OPENAI_FORECAST": "off", "SMARTBAR_OPENAI_LIVE": "off"})
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -67,7 +78,31 @@ class _CodexHome(unittest.TestCase):
 class TestLogin(_CodexHome):
     def test_reads_email_and_plan_from_the_claims(self):
         _write_auth(self.home, "duc@x.com", "prolite")
-        self.assertEqual(codex.login(), ("duc@x.com", "Pro Lite"))
+        self.assertEqual(codex.login(), ("duc@x.com", "Pro"))
+
+    def test_the_email_can_be_in_the_profile_claim(self):
+        _write_claims(self.home, {
+            "https://api.openai.com/profile": {"email": "duc@x.com"},
+            "https://api.openai.com/auth": {"chatgpt_plan_type": "plus"}})
+        self.assertEqual(codex.login(), ("duc@x.com", "Plus"))
+
+    def test_the_home_of_codex_itself_is_the_fallback(self):
+        with mock.patch.dict(os.environ, {"CODEX_HOME": "/somewhere/codex"}):
+            self.assertEqual(codex.codex_home(), str(self.home))
+            os.environ["SMARTBAR_CODEX_HOME"] = ""
+            self.assertEqual(codex.codex_home(), "/somewhere/codex")
+            os.environ["CODEX_HOME"] = ""
+            self.assertEqual(codex.codex_home(), os.path.expanduser("~/.codex"))
+
+    def test_an_unreadable_auth_file_is_not_a_sign_out(self):
+        _write_auth(self.home, "a@x.com")
+        self.assertTrue(codex.accounts()[0].active)
+        (self.home / "auth.json").unlink()
+        (self.home / "auth.json").mkdir()       # opening it fails
+        self.assertIsNone(codex.login())
+        self.assertTrue(codex.accounts()[0].active)
+        (self.home / "auth.json").rmdir()
+        self.assertFalse(codex.accounts()[0].active)
 
     def test_apikey_mode_has_no_chatgpt_login(self):
         (self.home / "auth.json").write_text(json.dumps(
@@ -130,6 +165,44 @@ class TestRateLimits(_CodexHome):
         self.assertEqual(metrics["7d"]["pct"], 30.0)
         self.assertEqual(metrics["7d"]["label"], "7d")
         self.assertEqual(measured, "2026-07-25T10:00:00.000Z")
+
+    def test_a_minute_less_is_still_the_same_window(self):
+        for lid, key in (("codex", "7d"), ("codex_bengalfox",
+                                           "scoped:Bengalfox")):
+            _write_rollout(self.home, "rollout-a.jsonl", [
+                ("2026-07-25T10:00:00Z", _rl(lid, _win(10079, 97.0))),
+                ("2026-07-25T11:00:00Z", _rl(lid, _win(10080, 29.0)))])
+            self.assertEqual(self.limits()[0][key]["pct"], 29.0)
+            codex._scan_cache.clear()
+            _write_rollout(self.home, "rollout-a.jsonl", [
+                ("2026-07-25T10:00:00Z", _rl(lid, _win(10080, 97.0))),
+                ("2026-07-25T11:00:00Z", _rl(lid, _win(10079, 15.0)))])
+            self.assertEqual(self.limits()[0][key]["pct"], 15.0)
+
+    def test_an_ended_window_codex_stopped_sending_is_dropped(self):
+        _write_rollout(self.home, "rollout-a.jsonl", [
+            ("2026-07-25T10:00:00Z",
+             _rl(primary=_win(300, 70.0, PAST), secondary=_win(10080, 20.0))),
+            ("2026-07-25T16:00:00Z", _rl(primary=_win(10080, 29.0)))])
+        self.assertEqual(list(self.limits()[0]), ["7d"])
+        # Still sent, it reads 0%: the budget is back.
+        _write_rollout(self.home, "rollout-a.jsonl", [
+            ("2026-07-25T16:00:00Z",
+             _rl(primary=_win(300, 70.0, PAST), secondary=_win(10080, 29.0)))])
+        self.assertEqual(self.limits()[0]["5h"]["pct"], 0.0)
+
+    def test_only_the_rollouts_of_the_last_scan_stay_cached(self):
+        event = ("2026-07-25T10:00:00Z", _rl(primary=_win(300, 7.0)))
+        old = _write_rollout(self.home, "rollout-a.jsonl", [event])
+        codex._scan_cache.clear()
+        codex._start_cache.clear()
+        self.limits()
+        codex._started(str(old))
+        old.unlink()
+        new = _write_rollout(self.home, "rollout-b.jsonl", [event])
+        self.limits()
+        self.assertEqual(list(codex._scan_cache), [str(new)])
+        self.assertEqual(list(codex._start_cache), [])
 
     def test_scoped_limit_prefers_its_weekly_window(self):
         _write_rollout(self.home, "rollout-a.jsonl", [
@@ -229,7 +302,7 @@ class TestPlanFilter(_CodexHome):
             ("2026-07-25T10:00:00Z",
              _rl(primary=_win(300, 42.0), plan_type="prolite"))])
         acct = codex.accounts()[0]
-        self.assertEqual(acct.plan, "Pro Lite")
+        self.assertEqual(acct.plan, "Pro")
         self.assertEqual([m.key for m in acct.metrics], ["5h"])
 
 
@@ -267,7 +340,7 @@ class TestAccounts(_CodexHome):
         self.assertEqual([m.key for m in codex.accounts()[0].metrics], ["5h"])
         _write_auth(self.home, "a@x.com", "pro")
         acct = codex.accounts()[0]
-        self.assertEqual((acct.plan, acct.metrics), ("Pro", []))
+        self.assertEqual((acct.plan, acct.metrics), ("Pro (More)", []))
 
     def test_unchanged_plan_keeps_metrics_after_events_age_out(self):
         _write_auth(self.home, "a@x.com", "pro")
@@ -378,7 +451,7 @@ class TestAccounts(_CodexHome):
         acct = accts[0]
         self.assertEqual((acct.email, acct.plan, acct.active, acct.status,
                           acct.provider),
-                         ("a@x.com", "Pro", True, "ok", "openai"))
+                         ("a@x.com", "Pro (More)", True, "ok", "openai"))
         self.assertEqual([(m.key, m.pct) for m in acct.metrics],
                          [("5h", 42.0)])
 
@@ -406,7 +479,7 @@ class TestAccounts(_CodexHome):
         _write_auth(self.home, "a@x.com", "pro")
         codex.accounts()
         _write_auth(self.home, "a@x.com", "prolite")
-        self.assertEqual(codex.accounts()[0].plan, "Pro Lite")
+        self.assertEqual(codex.accounts()[0].plan, "Pro")
 
     def test_registry_holds_labels_and_numbers_only(self):
         _write_auth(self.home, "a@x.com", "pro")
@@ -469,7 +542,7 @@ class TestAccounts(_CodexHome):
         self.assertEqual(len(body["accounts"]), 1)
         acct = body["accounts"][0]
         self.assertEqual(acct["email"], "a@x.com")
-        self.assertEqual(acct["plan"], "Pro Lite")
+        self.assertEqual(acct["plan"], "Pro")
         self.assertTrue(acct["active"])
         self.assertEqual(acct["status"], "ok")
         self.assertIn("stateText", acct)
@@ -491,13 +564,243 @@ class TestAccounts(_CodexHome):
         _write_auth(self.home, "a@x.com", "pro")
         acct = codex.payload()["accounts"][0]
         self.assertEqual(acct["metrics"], [])
-        self.assertEqual(acct["stateText"], "No Codex usage since this sign-in yet")
+        self.assertEqual(acct["stateText"], "No Codex limits reported yet")
 
     def test_payload_marks_disabled_when_smartbar_openai_is_off(self):
         with mock.patch.dict(os.environ, {"SMARTBAR_OPENAI": "off"}):
             body = codex.payload()
         self.assertTrue(body.get("disabled"))
         self.assertEqual(body["accounts"], [])
+
+
+class TestAttribution(_CodexHome):
+    """Whose usage an event is. auth.json carries the real clock's change
+    time, so these run around the real now."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = datetime.now(timezone.utc)
+        self.reset_a = (self.now + timedelta(days=3)).timestamp()
+        self.reset_b = (self.now + timedelta(days=6)).timestamp()
+
+    def at(self, minutes):
+        return self.now + timedelta(minutes=minutes)
+
+    def write(self, name, *events, started=None):
+        """A rollout of (minutes from now, limits) events."""
+        path = _write_rollout(self.home, name, [
+            (codex._iso(self.at(minutes).timestamp()), limits)
+            for minutes, limits in events])
+        if started is not None:
+            meta = json.dumps({"timestamp": codex._iso(
+                self.at(started).timestamp()), "type": "session_meta"})
+            path.write_text(meta + "\n" + path.read_text())
+        return path
+
+    def poll(self, minutes=0):
+        """[(email, {window: pct})] of a poll that many minutes from now."""
+        codex._scan_cache.clear()
+        codex._start_cache.clear()
+        return [(a.email, {m.key: m.pct for m in a.metrics})
+                for a in codex.accounts(self.at(minutes))]
+
+    def registry(self):
+        return json.loads((self.cache / "openai-accounts.json").read_text())
+
+    def switch_to_b(self, a_windows=None, seen=True):
+        """a@x.com at 80%, then b@x.com signs in on the same plan. `seen`:
+        a poll notices at once."""
+        _write_auth(self.home, "a@x.com", "pro")
+        self.write("rollout-a.jsonl", (-5, a_windows or _rl(
+            primary=_win(10080, 80.0, self.reset_a))))
+        self.poll()
+        _write_auth(self.home, "b@x.com", "pro")
+        if seen:
+            self.poll()
+
+    @unittest.skipIf(os.name == "nt", "Windows counts from the poll")
+    def test_usage_before_the_poll_that_sees_the_login_counts(self):
+        self.switch_to_b(seen=False)
+        self.write("rollout-b.jsonl",
+                   (1, _rl(primary=_win(10080, 95.0, self.reset_b))))
+        self.assertEqual(self.poll(6), [("b@x.com", {"7d": 95.0}),
+                                        ("a@x.com", {"7d": 80.0})])
+
+    def test_an_old_file_moved_into_place_counts_from_the_move(self):
+        self.switch_to_b(seen=False)
+        auth = self.home / "auth.json"
+        saved = self.home / "saved.json"
+        auth.rename(saved)
+        os.utime(saved, (1, 1))
+        saved.rename(auth)
+        with mock.patch.object(codex.sys, "platform", "linux"):
+            changed = codex._auth_changed(self.at(60))
+        if os.name != "nt":
+            self.assertGreater(changed, self.at(-1))
+        self.assertLess(changed, self.at(5))
+
+    def test_windows_counts_a_login_from_the_poll_that_sees_it(self):
+        self.switch_to_b(seen=False)
+        with mock.patch.object(codex.sys, "platform", "win32"):
+            self.poll(6)
+        self.assertEqual(self.registry()["cutoff"],
+                         codex._iso(self.at(6).timestamp()))
+
+    def test_a_session_of_the_old_login_stays_off_the_new_card(self):
+        self.switch_to_b()
+        self.write("rollout-a.jsonl",
+                   (5, _rl(primary=_win(10080, 85.0, self.reset_a + 30))))
+        self.assertEqual(self.poll(6), [("b@x.com", {}),
+                                        ("a@x.com", {"7d": 80.0})])
+
+    def test_an_old_sessions_scoped_limit_stays_off_the_new_card(self):
+        self.switch_to_b(_rl("codex_bengalfox",
+                             secondary=_win(10080, 30.0, self.reset_a)))
+        self.write("rollout-a.jsonl", (5, _rl(
+            "codex_bengalfox", secondary=_win(10080, 31.0, self.reset_a))))
+        self.assertEqual(self.poll(6)[0], ("b@x.com", {}))
+
+    def test_accounts_that_reset_together_keep_their_own_usage(self):
+        # OpenAI can reset everyone at once: the weekly reset times match,
+        # the 5h ones or the lower use still tell the accounts apart.
+        self.switch_to_b(_rl(primary=_win(300, 50.0, self.at(200).timestamp()),
+                             secondary=_win(10080, 80.0, self.reset_a)))
+        self.write("rollout-b.jsonl", (5, _rl(
+            primary=_win(300, 90.0, self.at(290).timestamp()),
+            secondary=_win(10080, 85.0, self.reset_a))))
+        self.assertEqual(self.poll(6)[0], ("b@x.com", {"5h": 90.0, "7d": 85.0}))
+        # Known to be shared, the time no longer hides b@x.com's own events.
+        self.write("rollout-b.jsonl",
+                   (8, _rl(primary=_win(10080, 97.0, self.reset_a))))
+        self.assertEqual(self.poll(9)[0][1]["7d"], 97.0)
+
+    def test_lower_use_in_the_same_window_is_another_account(self):
+        self.switch_to_b()
+        self.write("rollout-b.jsonl",
+                   (5, _rl(primary=_win(10080, 10.0, self.reset_a))))
+        self.assertEqual(self.poll(6)[0], ("b@x.com", {"7d": 10.0}))
+
+    def test_a_plan_change_shows_before_the_token_is_renewed(self):
+        _write_auth(self.home, "a@x.com", "plus")
+        self.write("rollout-1.jsonl", (-5, _rl(
+            primary=_win(10080, 20.0, self.reset_a), plan_type="plus")))
+        self.assertEqual(self.poll(), [("a@x.com", {"7d": 20.0})])
+        self.write("rollout-2.jsonl", (60, _rl(
+            primary=_win(10080, 96.0, self.reset_b), plan_type="pro")),
+            started=59)
+        self.assertEqual(self.poll(120), [("a@x.com", {"7d": 96.0})])
+        self.assertEqual(codex.accounts(self.at(121))[0].plan, "Pro (More)")
+
+    def test_another_plan_in_an_older_rollout_is_not_a_plan_change(self):
+        _write_auth(self.home, "a@x.com", "plus")
+        self.write("rollout-1.jsonl", (60, _rl(
+            primary=_win(10080, 96.0, self.reset_b), plan_type="pro")),
+            started=-600)
+        self.assertEqual(self.poll(120), [("a@x.com", {})])
+
+    def test_events_older_than_the_claimed_plans_are_not_a_plan_change(self):
+        _write_auth(self.home, "a@x.com", "plus")
+        self.write("rollout-1.jsonl",
+                   (60, _rl(primary=_win(10080, 96.0, self.reset_b),
+                            plan_type="pro")),
+                   (70, _rl(primary=_win(10080, 20.0, self.reset_a),
+                            plan_type="plus")), started=59)
+        self.assertEqual(self.poll(120), [("a@x.com", {"7d": 20.0})])
+
+    def test_the_plan_of_another_remembered_account_is_not_a_plan_change(self):
+        _write_auth(self.home, "a@x.com", "pro")
+        self.poll()
+        _write_auth(self.home, "b@x.com", "plus")
+        self.write("rollout-1.jsonl", (60, _rl(
+            primary=_win(10080, 96.0, self.reset_b), plan_type="pro")),
+            started=59)
+        self.assertEqual(self.poll(120)[0], ("b@x.com", {}))
+
+    def test_another_workspace_of_the_same_address_starts_clean(self):
+        _write_auth(self.home, "a@x.com", "team", workspace="ws-1")
+        self.write("rollout-1.jsonl",
+                   (-5, _rl(primary=_win(10080, 90.0, self.reset_a))))
+        self.assertEqual(self.poll(), [("a@x.com", {"7d": 90.0})])
+        _write_auth(self.home, "a@x.com", "team", workspace="ws-2")
+        self.assertEqual(self.poll(2), [("a@x.com", {})])
+        self.write("rollout-2.jsonl",
+                   (5, _rl(primary=_win(10080, 7.0, self.reset_b))))
+        self.assertEqual(self.poll(6), [("a@x.com", {"7d": 7.0})])
+
+    def test_a_registry_of_an_earlier_version_keeps_its_cards(self):
+        # No loginAt and no workspace yet, plus a field nobody knows.
+        window = {"label": "7d", "short": "7d", "pct": 61.0,
+                  "resets_at": codex._iso(self.reset_a)}
+        self.cache.mkdir()
+        (self.cache / "openai-accounts.json").write_text(json.dumps({
+            "active": "a@x.com", "cutoff": "", "schema": 9, "accounts": {
+                "a@x.com": {"plan": "Pro", "planType": "pro", "someday": [1],
+                            "metrics": {"7d": window}},
+                "b@x.com": {}, "c@x.com": {"metrics": {"7d": {}}}}}))
+        _write_auth(self.home, "a@x.com", "pro", workspace="ws-1")
+        self.assertEqual(self.poll()[0], ("a@x.com", {"7d": 61.0}))
+        self.assertEqual(self.registry()["accounts"]["a@x.com"]["workspace"],
+                         "ws-1")
+        # A token without the claim does not forget the workspace.
+        _write_auth(self.home, "a@x.com", "pro")
+        self.assertEqual(self.poll(1)[0], ("a@x.com", {"7d": 61.0}))
+
+    def test_a_new_login_inherits_nothing_after_a_card_removal(self):
+        _write_auth(self.home, "a@x.com", "pro")
+        self.write("rollout-a.jsonl",
+                   (-5, _rl(primary=_win(10080, 90.0, self.reset_a))))
+        self.poll()
+        (self.home / "auth.json").unlink()
+        self.poll()
+        codex.remove_account("a@x.com")
+        _write_auth(self.home, "b@x.com", "pro")
+        self.assertEqual(self.poll(1), [("b@x.com", {})])
+
+    def test_a_login_after_a_signed_out_spell_inherits_nothing(self):
+        self.write("rollout-a.jsonl",
+                   (-5, _rl(primary=_win(10080, 90.0, self.reset_a))))
+        self.assertEqual(self.poll(), [])
+        cutoff = self.registry()["cutoff"]
+        self.poll(1)
+        self.assertEqual(self.registry()["cutoff"], cutoff)
+        _write_auth(self.home, "b@x.com", "pro")
+        self.assertEqual(self.poll(2), [("b@x.com", {})])
+
+    def test_events_name_some_plans_in_another_way(self):
+        for claim, written in (("hc", "enterprise"), ("education", "edu"),
+                               ("newtier", "unknown")):
+            _write_auth(self.home, "a@x.com", claim)
+            self.write("rollout-1.jsonl", (-5, _rl(primary=_win(
+                10080, 95.0, self.reset_a), plan_type=written)))
+            self.assertEqual(self.poll(), [("a@x.com", {"7d": 95.0})], claim)
+
+    def test_an_account_says_how_old_its_numbers_are(self):
+        self.switch_to_b()
+        b, a = codex.accounts(self.at(1))
+        self.assertEqual(b.fetched_at, "")
+        self.assertEqual(a.fetched_at, codex._iso(self.at(-5).timestamp()))
+
+    def test_a_remembered_card_takes_the_present_plan_name(self):
+        self.switch_to_b()
+        reg = self.registry()
+        reg["accounts"]["a@x.com"].update(plan="Pro Lite", planType="prolite")
+        (self.cache / "openai-accounts.json").write_text(json.dumps(reg))
+        self.assertEqual(codex.accounts(self.at(1))[1].plan, "Pro")
+
+    def test_a_window_without_a_reset_time_keeps_its_number(self):
+        _write_auth(self.home, "a@x.com", "pro")
+        self.write("rollout-1.jsonl", (-5, _rl(
+            primary=_win(300, 92.0, None), secondary=_win(10080, 40.0, None))))
+        account = codex.accounts(self.now)[0]
+        self.assertEqual([(m.key, m.pct, m.resets_at) for m in account.metrics],
+                         [("5h", 92.0, ""), ("7d", 40.0, "")])
+        # Its length bounds it: five hours later the 5h budget is back, also
+        # once its session file is gone.
+        self.assertEqual(self.poll(300), [("a@x.com", {"5h": 0.0, "7d": 40.0})])
+        for path in self.home.glob("sessions/*/*/*/*"):
+            path.unlink()
+        self.assertEqual(self.poll(301), [("a@x.com", {"5h": 0.0, "7d": 40.0})])
+        self.assertEqual(self.poll(8 * 1440), [("a@x.com", {"5h": 0.0, "7d": 0.0})])
 
 
 REPO = Path(__file__).resolve().parent.parent
@@ -515,7 +818,7 @@ class TestOpenAICli(_CodexHome):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         body = json.loads(proc.stdout)
         self.assertEqual(body["accounts"][0]["email"], "a@x.com")
-        self.assertEqual(body["accounts"][0]["plan"], "Pro Lite")
+        self.assertEqual(body["accounts"][0]["plan"], "Pro")
         self.assertEqual(body["accounts"][0]["metrics"][0]["pct"], 42.0)
 
 
