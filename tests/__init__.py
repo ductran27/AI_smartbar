@@ -13,6 +13,9 @@ the user's real ~/.cache/ai-smartbar/warmup.log.
   SMARTBAR_WARMUP_AGY explicitly.
 - SMARTBAR_OPENAI_LIVE=off: no test starts the machine's own `codex`. Tests of
   the live reading set it, and a stand-in program, themselves.
+- SMARTBAR_CSWAP / CLAUDE_CONFIG_DIR: a claude-swap that does not exist and an
+  empty Claude Code folder, so no test can store or switch a real login. Tests
+  of either set their own.
 - SMARTBAR_CACHE_DIR / SMARTBAR_CONFIG_DIR: a per-run temp sandbox, so
   module-level constants (LOG_FILE, STATE_FILE, …) frozen at import time
   point somewhere disposable. Explicitly exported values win — a developer
@@ -28,6 +31,12 @@ import tempfile
 os.environ.setdefault("SMARTBAR_PRESENCE", "off")
 os.environ.setdefault("SMARTBAR_WARMUP_AGY", "off")
 os.environ.setdefault("SMARTBAR_OPENAI_LIVE", "off")
+
+_NOWHERE = tempfile.mkdtemp(prefix="smartbar-tests-")
+atexit.register(shutil.rmtree, _NOWHERE, ignore_errors=True)
+os.environ["SMARTBAR_CSWAP"] = os.path.join(_NOWHERE, "no-cswap")
+os.environ["SMARTBAR_CSWAP_PYTHON"] = ""
+os.environ["CLAUDE_CONFIG_DIR"] = _NOWHERE
 
 _SANDBOX = None
 if not os.environ.get("SMARTBAR_CACHE_DIR") \

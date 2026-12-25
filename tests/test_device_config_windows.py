@@ -193,6 +193,7 @@ class TestTheRuntimeLoaderD2(unittest.TestCase):
             "import smartbar.presence_runner\n"
             "import smartbar.core.device_config\n"
             "import runpy\n"
+            "os.environ.pop('SMARTBAR_CSWAP', None)\n"
             "preset = %r\n"
             "if preset is not None:\n"
             "    os.environ['SMARTBAR_CSWAP'] = preset\n"
