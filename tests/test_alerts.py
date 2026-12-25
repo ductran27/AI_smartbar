@@ -5,6 +5,7 @@ v3: alerts fire when a metric's % used climbs to the red threshold
 """
 import os
 import unittest
+from datetime import datetime, timedelta, timezone
 
 from smartbar.core import model
 from smartbar.core.alerts import AlertManager
@@ -46,6 +47,20 @@ class TestAlerts(unittest.TestCase):
         self.mgr.check(snap(92))
         self.mgr.check(snap(5))          # window reset -> plenty of room again
         self.assertEqual(len(self.mgr.check(snap(91))), 1)
+
+    def test_a_login_about_to_end_is_told_once_whatever_slot_it_is_on(self):
+        current = snap(1, other_pct=1)
+        now = datetime.now(timezone.utc)
+        current.accounts[1].login_ends = (now + timedelta(days=9)).isoformat()
+        self.assertEqual(self.mgr.check(current), [])
+        current.accounts[1].login_ends = (now + timedelta(days=2)).isoformat()
+        found = self.mgr.check(current)
+        self.assertEqual([a.body for a in found], ["Sign in again: b@x.com"])
+        self.assertTrue(found[0].title.startswith("Claude: Login ends"))
+        self.assertEqual(self.mgr.check(current), [])
+        # Another login of the same slot.
+        current.accounts[1].login_ends = (now + timedelta(days=1)).isoformat()
+        self.assertEqual(len(self.mgr.check(current)), 1)
 
     def test_readings_around_the_line_are_one_alert(self):
         for build in (snap, openai_snap, agy_snap):

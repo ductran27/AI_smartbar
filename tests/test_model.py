@@ -8,6 +8,7 @@ there is no measurement at all.
 import os
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 from smartbar.core import model
 
@@ -693,6 +694,24 @@ class TestProviderModel(unittest.TestCase):
             acct = account()
             acct.saved_resets, acct.saved_resets_until = count, until
             self.assertEqual(model.saved_resets_text(acct, now), text)
+
+    def test_a_login_about_to_end_says_when(self):
+        ends = datetime(2026, 12, 26, 16, 26).astimezone()    # local
+        acct = account()
+        acct.login_ends = ends.isoformat()
+        with mock.patch.object(model, "prefers_24_hour_clock",
+                               return_value=True):
+            for before, text in (
+                    (timedelta(days=3, minutes=1), ""),
+                    (timedelta(days=3), "Login ends 26 Dec, 16:26"),
+                    (timedelta(minutes=1), "Login ends 26 Dec, 16:26"),
+                    (timedelta(0), "Login has ended")):
+                self.assertEqual(
+                    model.login_ends_text(acct, ends - before), text)
+        dead = account(ok=False, status="relogin_required")
+        dead.login_ends = acct.login_ends
+        self.assertEqual(model.login_ends_text(dead, ends), "")
+        self.assertEqual(model.login_ends_text(account(), ends), "")
 
     def test_signed_out_accounts_explain_themselves(self):
         acct = account(ok=False, status="signed_out", metrics=[metric("7d")])

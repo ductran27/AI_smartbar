@@ -356,6 +356,8 @@ Bumps the version, commits, pushes to `main`, then creates and pushes the `vX.Y.
 
 **Adding accounts:** On macOS with claude-swap 1.7+, **Add account** in the menu opens `cswap login` in Terminal. It signs in to the new account without touching the login Claude Code is using, so nothing can be lost. `/login` in Claude Code works too.
 
+**Before a login ends:** With claude-swap 1.7+, the card says "Login ends …" from 3 days before, and one notification names the account. Sign in again on the card, or run `cswap login N`.
+
 **If an inactive account dies:** Press **Sign in** on its card (macOS, claude-swap 1.7+), or sign in to Claude Code as that account once with `/login`. Until then its card shows "Re-login required" and the switch button is disabled.
 
 **Multi-machine:** Sign in on each machine once (auto-registration handles it). Do NOT copy claude-swap backups between machines — two machines refreshing the same grant rotate each other's tokens dead.

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .model import best_switch, red_threshold, used_pct, worst
+from .model import best_switch, login_ends_text, red_threshold, used_pct, worst
 from .reset_countdown_format import parse_iso, remaining_text
 
 # One usage window = one notification. The API re-stamps resets_at with
@@ -46,6 +46,16 @@ class AlertManager:
     def check(self, snapshot):
         alerts = []
         threshold = red_threshold()
+        # Every slot, not only the one in use: a dead login cannot be
+        # switched to.
+        for account in snapshot.accounts:
+            text = login_ends_text(account)
+            key = ("login", account.number)
+            if text and not same_window(self._fired.get(key),
+                                        account.login_ends):
+                self._fired[key] = account.login_ends
+                alerts.append(Alert(title=f"Claude: {text}",
+                                    body=f"Sign in again: {account.email}"))
         account = snapshot.active_account
         if account is not None:
             for metric in account.metrics:

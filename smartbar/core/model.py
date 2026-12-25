@@ -15,7 +15,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from smartbar.core.reset_countdown_format import (
     parse_iso,
@@ -160,6 +160,7 @@ class Account:
     retry_at: str = ""       # when cswap reads the usage again
     disabled: bool = False   # held out of rotation in cswap
     warning: str = ""        # cswap thinks two slots hold one login
+    login_ends: str = ""     # when this login has to be renewed; "" unknown
     # Limit resets the provider lets the user keep for later (None: unknown),
     # and when the first of them ends.
     saved_resets: int | None = None
@@ -375,6 +376,24 @@ def saved_resets_text(account, now=None) -> str:
     local = until.astimezone()
     return (f"{text}, {'use by' if count == 1 else 'first ends'} "
             f"{local.day} {local:%b}")
+
+
+# How long before a login ends its card and one notification say so.
+LOGIN_WARN_DAYS = 3
+
+
+def login_ends_text(account, now=None) -> str:
+    """"Login ends 26 Dec, 4:26 PM" during its last days, else "". A slot
+    whose login is already dead says so by itself."""
+    ends = parse_iso(account.login_ends)
+    now = now or datetime.now(timezone.utc)
+    if (ends is None or switch_blocked(account)
+            or ends - now > timedelta(days=LOGIN_WARN_DAYS)):
+        return ""
+    if ends <= now:
+        return "Login has ended"
+    local = ends.astimezone()
+    return f"Login ends {local.day} {local:%b}, {clock_text(account.login_ends)}"
 
 
 OPENAI_IDLE_TEXT = "No Codex limits reported yet"

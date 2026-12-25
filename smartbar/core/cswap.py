@@ -546,7 +546,8 @@ def parse_snapshot(text: str) -> Snapshot:
                        fetched_at=raw.get("usageFetchedAt") or "",
                        usage_error=raw.get("usageError") or "",
                        retry_at=raw.get("usageRetryAt") or "",
-                       disabled=bool(raw.get("disabled")))
+                       disabled=bool(raw.get("disabled")),
+                       login_ends=raw.get("loginExpiresAt") or "")
         if acct.ok:
             acct.metrics = _metrics(usage)
         elif raw.get("lastGoodFetchedAt"):

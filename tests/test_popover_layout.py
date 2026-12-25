@@ -774,6 +774,20 @@ class TestSignedOutCard(unittest.TestCase):
         self.assertNotIn("Signed out", found)
 
 
+class TestLoginAboutToEnd(unittest.TestCase):
+    def test_the_card_asks_for_a_new_sign_in(self):
+        acct = account()
+        plain = layout.card_height(acct, now=NOW)
+        acct.login_ends = (NOW + timedelta(days=9)).isoformat()
+        self.assertEqual(layout.card_height(acct, now=NOW), plain)
+        acct.login_ends = (NOW + timedelta(days=1)).isoformat()
+        self.assertGreater(layout.card_height(acct, now=NOW), plain)
+        found = labels(layout.build(snap(acct), now=NOW))
+        self.assertTrue(any(text.startswith("Login ends")
+                            and text.endswith("Sign in again")
+                            for text in found), found)
+
+
 class TestSavedResets(unittest.TestCase):
     def test_a_black_line_under_the_bars_says_where_to_use_it(self):
         for provider, tip in (("openai", "Use it in Codex: /usage"),

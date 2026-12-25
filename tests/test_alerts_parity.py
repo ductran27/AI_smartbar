@@ -20,7 +20,7 @@ import re
 import unittest
 
 import smartbar
-from smartbar.core import alerts
+from smartbar.core import alerts, model
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(smartbar.__file__)))
 SWIFT_DIR = os.path.join(REPO, "macos-swift", "Sources", "AISmartbar")
@@ -66,6 +66,15 @@ class TestWindowParity(SwiftPresent):
         self.assertIsNotNone(match, "could not find the tolerance")
         self.assertEqual(int(match.group(1)), alerts.WINDOW_TOLERANCE_S)
         self.assertIn("< windowTolerance", text)
+
+
+class TestLoginParity(SwiftPresent):
+    def test_both_warn_as_early(self):
+        models = _read(os.path.join(os.path.dirname(USAGE_STORE_SOURCE),
+                                    "Models.swift"))
+        match = re.search(r"loginWarnDays: Double = (\d+)", models)
+        self.assertIsNotNone(match, "could not find the days")
+        self.assertEqual(int(match.group(1)), model.LOGIN_WARN_DAYS)
 
 
 class TestRearmParity(SwiftPresent):

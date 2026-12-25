@@ -539,7 +539,25 @@ final class UsageStore: ObservableObject {
         return abs(first.timeIntervalSince(second)) < windowTolerance
     }
 
+    /// One notification for each login about to end, on any slot: a dead one
+    /// cannot be switched to. Mirror of the first loop of core/alerts.check.
+    nonisolated static func loginAlerts(_ accounts: [Account], fired: inout [String: String],
+                            now: Date = Date()) -> [(title: String, body: String)] {
+        accounts.compactMap { account in
+            let text = account.loginEndsText(now: now)
+            guard !text.isEmpty, let ends = account.loginEnds else { return nil }
+            let key = "\(account.number)-login"
+            let stamp = ends.ISO8601Format()
+            if sameWindow(fired[key], stamp) { return nil }
+            fired[key] = stamp
+            return ("Claude: \(text)", "Sign in again: \(account.email)")
+        }
+    }
+
     private func checkAlerts(_ snap: Snapshot) {
+        for alert in Self.loginAlerts(snap.accounts, fired: &fired) {
+            Self.notify(title: alert.title, body: alert.body)
+        }
         guard let account = snap.activeAccount else { return }
         let threshold = Thresholds.red
         for metric in account.metrics {

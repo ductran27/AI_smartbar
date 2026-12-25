@@ -140,6 +140,9 @@ def _notes(account, now=None, capture_error="") -> list:
     found = []
     if account.warning:
         found.append((account.warning, True))
+    ends = model.login_ends_text(account, now)
+    if ends:
+        found.append((f"{ends}. Sign in again", True))
     if not account.metrics:
         found.append((model.card_text(account, now, capture_error),
                       model.switch_blocked(account)

@@ -26,6 +26,7 @@ struct CswapAccountRaw: Decodable {
     var lastGoodFetchedAt: String?
     var usageError: String?
     var usageRetryAt: String?
+    var loginExpiresAt: String?
     var disabled: Bool?
 }
 
@@ -217,6 +218,7 @@ struct Account: Identifiable, Equatable {
     var disabled: Bool = false         // held out of rotation in cswap
     var warning: String = ""           // cswap thinks two slots hold one login
     var sharesLogin: Bool = false      // ... and has proof of it
+    var loginEnds: Date?               // when this login has to be renewed
 
     var id: Int { number }
 
@@ -285,6 +287,20 @@ struct Account: Identifiable, Equatable {
     /// The line above the bars about a login two slots share.
     func warningText(canSignIn: Bool = false) -> String {
         sharesLogin && !canSignIn ? "\(warning). Sign in again" : warning
+    }
+
+    /// Mirror of model.LOGIN_WARN_DAYS.
+    static let loginWarnDays: Double = 3
+
+    /// "Login ends 26 Dec at 16:26" during its last days, else "". Mirror of
+    /// model.login_ends_text.
+    func loginEndsText(now: Date = Date()) -> String {
+        guard let loginEnds, !switchBlocked,
+              loginEnds.timeIntervalSince(now) <= Self.loginWarnDays * 86400
+        else { return "" }
+        if loginEnds <= now { return "Login has ended" }
+        return "Login ends " + loginEnds.formatted(
+            .dateTime.day().month(.abbreviated).hour().minute())
     }
 
     /// Whether this slot is the one of `login`.
@@ -651,6 +667,7 @@ struct Snapshot: Equatable {
             account.usageError = raw.usageError ?? ""
             account.retryAt = TimeRemaining.parseISO(raw.usageRetryAt ?? "")
             account.disabled = raw.disabled ?? false
+            account.loginEnds = TimeRemaining.parseISO(raw.loginExpiresAt ?? "")
             if !ok, let readAt = TimeRemaining.parseISO(raw.lastGoodFetchedAt ?? "") {
                 account.lastGood = rows(raw.lastGoodUsage)
                 account.lastGoodAt = readAt

@@ -161,6 +161,11 @@ struct AccountCardView: View, Equatable {
                 warningLine(account.warningText(canSignIn: canSignIn),
                             signIn: offersSignIn && !account.switchBlocked)
             }
+            if !account.loginEndsText().isEmpty {
+                warningLine(canSignIn ? account.loginEndsText()
+                                : "\(account.loginEndsText()). Sign in again",
+                            signIn: canSignIn && !account.needsSignIn)
+            }
             if account.metrics.isEmpty {
                 // By the minute: the age of the last reading moves, and one
                 // of its windows can reset, while the card is skipped.

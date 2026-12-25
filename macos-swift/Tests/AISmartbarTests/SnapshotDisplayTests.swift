@@ -70,6 +70,29 @@ final class SnapshotDisplayTests: XCTestCase {
         XCTAssertEqual(snapshot.accounts.map(\.needsSignIn), [true, true, false])
     }
 
+    func testALoginAboutToEndIsShownAndToldOnce() throws {
+        let snapshot = try parse("""
+        {"accounts": [
+          {"number": 1, "email": "a@x.com", "active": true, "usageStatus": "ok",
+           "usage": {}, "loginExpiresAt": "2026-08-20T00:00:00Z"},
+          {"number": 2, "email": "b@x.com", "usageStatus": "ok",
+           "usage": {}, "loginExpiresAt": "2026-07-26T00:00:00Z"},
+          {"number": 3, "email": "c@x.com", "usageStatus": "relogin_required",
+           "loginExpiresAt": "2026-07-26T00:00:00Z"}]}
+        """)
+        let texts = snapshot.accounts.map { $0.loginEndsText(now: now) }
+        XCTAssertEqual(texts[0], "")
+        XCTAssertTrue(texts[1].hasPrefix("Login ends "), texts[1])
+        XCTAssertEqual(texts[2], "", "a dead login says so by itself")
+        XCTAssertEqual(snapshot.accounts[1].loginEndsText(
+            now: now.addingTimeInterval(864_000)), "Login has ended")
+        var fired: [String: String] = [:]
+        let told = UsageStore.loginAlerts(snapshot.accounts, fired: &fired, now: now)
+        XCTAssertEqual(told.map(\.body), ["Sign in again: b@x.com"])
+        XCTAssertTrue(UsageStore.loginAlerts(snapshot.accounts, fired: &fired,
+                                             now: now).isEmpty)
+    }
+
     func testTheLastReadingIsCarriedToTheNextSnapshot() {
         var good = account(1, [metric("5h", 62, resetsAt: later)])
         good.fetchedAt = now.addingTimeInterval(-720)
