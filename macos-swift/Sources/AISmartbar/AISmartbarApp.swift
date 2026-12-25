@@ -88,6 +88,7 @@ struct AISmartbarApp: App {
                 .environmentObject(store)
                 .environmentObject(updates)
                 .environmentObject(store.presence)
+                .environmentObject(store.autoSwitch)
                 .environmentObject(store.plans)
                 .environmentObject(openai)
                 .environmentObject(agy)

@@ -134,6 +134,7 @@ struct PopoverView: View {
         .onAppear {
             updates.reload()
             warmup.refresh(ifOlderThan: 120)
+            if trackClaude { store.autoSwitch.refresh() }
             refreshTab(selectedProvider)
         }
         .onChange(of: selectedProvider) { next in

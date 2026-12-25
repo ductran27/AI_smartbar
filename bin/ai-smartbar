@@ -244,6 +244,12 @@ def main() -> int:
                         help="print current state to stdout and exit")
     parser.add_argument("--warmup-once", action="store_true",
                         help="run one gate-checked warmup pass and exit")
+    parser.add_argument("--auto-switch", metavar="ACTION",
+                        choices=("on", "off", "status", "once"), default=None,
+                        help="move to another Claude account before the one "
+                             "in use reaches a limit: turn it on or off, show "
+                             "its state, or look once (the apps do this every "
+                             "minute). Prints JSON")
     parser.add_argument("--warmup-status", action="store_true",
                         help="print warmup preferences and today's summary as JSON")
     parser.add_argument("--warmup-paused", choices=("on", "off"), default=None,
@@ -389,6 +395,16 @@ def main() -> int:
         )
         print(json.dumps({"ok": True, **warmup_runner.status_payload()}))
         return 0
+    if args.auto_switch is not None:
+        from smartbar.core import auto_switch
+        if args.auto_switch == "once":
+            answer = auto_switch.run_once()
+        elif args.auto_switch == "status":
+            answer = auto_switch.status()
+        else:
+            answer = auto_switch.set_on(args.auto_switch == "on")
+        print(json.dumps(answer))
+        return 1 if answer.get("error") else 0
     if args.warmup_now:
         from smartbar import warmup_runner
         report: dict = {}

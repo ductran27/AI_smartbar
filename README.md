@@ -23,7 +23,8 @@ before you hit the wall.**
 ## What it does
 
 - 🔋 **Glanceable usage.** Twin-pill menu-bar icon fills as you spend, colour-coded green → yellow → red → purple. Read your limit without opening anything.
-- ⚡ **One-click account switch.** `Make Active` to flip your Claude account instantly. New sessions use the new account; running ones keep theirs.
+- ⚡ **One-click account switch.** `Make Active` to flip your Claude account instantly. New sessions use the new account; see [Automatic switching](#automatic-switching) for running ones.
+- 🌙 **Automatic switching.** Off by default: moves to another Claude account before the one in use reaches a limit, so work goes on while you are away.
 - 🤖 **Claude + ChatGPT + Gemini.** Claude via [claude-swap](https://github.com/realiti4/claude-swap); ChatGPT/Codex from the installed Codex, or its local files; Gemini &amp; 3P Claude quotas via Antigravity CLI (`agy`).
 - 🎛️ **Custom status bar &amp; trackers.** Turn off unused providers in **More options → Trackers**, pin any provider (or **Auto · most constrained**) to the menu bar, and hover for a multi-provider summary.
 - 🖥️ **Cross-platform.** Native SwiftUI on macOS 13+; the same unit-tested panel on Linux and Windows.
@@ -81,7 +82,7 @@ For Claude, yes — it handles account switching. Sign in to Claude Code once; a
 Every percentage is "% used" on the exact scale Claude Code's `/usage` shows — no conversion, no estimates.
 
 **Does switching interrupt my running session?**
-No. The switch affects *new* sessions only; running ones keep their account.
+New sessions use the new account at once, and running ones follow within about a minute. Recent Claude Code versions stop a running session to ask first, and end its subagents; `cswap config set claude.disableAccountDialog true` lets sessions started after it go on without asking.
 
 **Which platforms are fully supported?**
 The macOS app is live-tested. Linux and Windows run the same unit-tested layout — see [Platform status](advanced#platform-status) below if you're on those.
@@ -126,6 +127,7 @@ All the details below are optional reading. Most users don't need to touch any o
 - [The Linux panel details](#the-linux-panel)
 - [Updating and releases](#updating-and-releases)
 - [Credential lifecycle](#credential-lifecycle)
+- [Automatic switching](#automatic-switching)
 - [Auto window-starter (warmup)](#auto-window-starter)
 - [Data freshness](#data-freshness)
 - [Development](#development)
@@ -177,7 +179,8 @@ Numbers are % USED (same scale as /usage). ▌ marks the ACTIVE account.
 - **Native macOS popover** with live countdowns, one card per account, one row per window (5h / 7d / per-model).
 - **Status ramp** — green (low) → yellow (≥50%) → light red (≥75%) → dark red (≥90%) → purple (100% spent). Thresholds tunable via `SMARTBAR_YELLOW`, `SMARTBAR_LOW`, `SMARTBAR_RED`.
 - **Pace tick** under each bar — if it's *after* the fill, you're ahead of schedule; *before* means you're burning faster than the clock.
-- **One-click switching** — `Make Active` flips the account instantly. New sessions pick it up; running ones don't.
+- **One-click switching** — `Make Active` flips the account instantly. New sessions pick it up at once.
+- **Automatic switching** — moves on before a limit is reached. See [Automatic switching](#automatic-switching).
 - **Remove an account** — hover a card and click the ✕ that appears. Claude removal runs `cswap remove`; OpenAI removal just forgets the card.
 - **Device presence** (macOS) — hover a card's header to see how many of your devices have that account active right now, all burning the same budget. Only shown if >1 device.
 - **ChatGPT / Codex tab** — automatically appears when you sign in with Codex. Read-only (no switch); numbers update every 3 minutes, with fire-once threshold notifications at the red threshold. Remembers signed-out accounts and forgets them on hover.
@@ -356,6 +359,21 @@ Bumps the version, commits, pushes to `main`, then creates and pushes the `vX.Y.
 **If an inactive account dies:** Press **Sign in** on its card (macOS, claude-swap 1.7+), or sign in to Claude Code as that account once with `/login`. Until then its card shows "Re-login required" and the switch button is disabled.
 
 **Multi-machine:** Sign in on each machine once (auto-registration handles it). Do NOT copy claude-swap backups between machines — two machines refreshing the same grant rotate each other's tokens dead.
+
+### Automatic switching
+
+A session that has stopped at a limit does not go on by itself after a switch, so the switch has to come first. Turn on **More options → Auto switch** (on Linux and Windows in the tray menu, or `ai-smartbar --auto-switch on` anywhere). It is off by default and needs claude-swap 1.7+. The app then runs [`cswap auto`](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md) once a minute, and right after the computer wakes up:
+
+- **When it leaves an account:** at 85% of the 5h window, or 98% of the weekly one or of Fable's.
+- **Where it goes:** to the account below those lines whose weekly window resets soonest, so that less of it expires unused. An account whose login is dead is left out.
+- **Fable** counts only while some account has Fable left. After that, work with the other models goes on.
+- **Every account at its limit:** you get one notification, and it looks again every 10 minutes and right after the first reset.
+
+A notification names both accounts and the window that caused the switch, and the menu shows the last one. `~/.cache/ai-smartbar/auto-switch.log` keeps the figures behind every decision. The app has to be running and the computer awake.
+
+**Running sessions:** Turning it on also runs `cswap config set claude.disableAccountDialog true`, so that Claude Code sessions started afterwards go on after a switch, and their subagents with them. Sessions that were already open may stop and ask. Going on means that the conversation is sent under the new account. To undo it, set the option to `false`.
+
+**Before you turn it on:** Anthropic does not forbid having several paid accounts, but one of its help pages names getting around usage limits with multiple accounts next to fraud and abuse, and it can suspend accounts without notice. Read its current terms and decide for yourself. There is no automatic switching for ChatGPT.
 
 ### Companion Gemini (`agy`) switcher (`SMARTBAR_AGY_SWITCHER`)
 

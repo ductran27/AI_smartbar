@@ -628,3 +628,31 @@ def add() -> None:
         if proc.returncode != 97:
             raise CswapError(_failure(proc) or "cswap add failed")
     _run(["add"])
+
+
+def config_set(key: str, value: str) -> None:
+    _run(["config", "set", key, value])
+
+
+def auto(args: list) -> list:
+    """One `cswap auto --once`: look at every account and switch if it is
+    time. Returns the events it reported. Its exit code only repeats them, so
+    it matters when there are none."""
+    argv = ["auto", "--once", "--json", *args]
+    try:
+        proc = _exec([_binary(), *argv])
+    except subprocess.TimeoutExpired as exc:
+        raise CswapTimeout(f"cswap auto timed out after {TIMEOUT}s") from exc
+    except OSError as exc:
+        raise CswapError(f"failed to run cswap: {exc}") from exc
+    events = []
+    for line in proc.stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and "event" in event:
+            events.append(event)
+    if not events:
+        raise CswapError(_failure(proc) or "cswap auto gave no answer")
+    return events

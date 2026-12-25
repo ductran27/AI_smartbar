@@ -507,6 +507,47 @@ class TestPollingSurvivesAFailedRepaint(ControllerTestCase):
                 self.assertFalse(self.controller.refreshing)
 
 
+class TestAutoSwitch(ControllerTestCase):
+    def look(self, on=True, **told):
+        with mock.patch.object(tc.auto_switch, "is_on", return_value=on), \
+                mock.patch.object(tc.auto_switch, "run_once", return_value={
+                    "switched": False, "title": "", "body": "", **told}) as run:
+            self.controller._watch_limits()
+            if self.thread_cls.called:
+                self.run_last_worker()
+        self.host.drain()
+        return run
+
+    def test_off_starts_nothing(self):
+        self.look(on=False).assert_not_called()
+        self.thread_cls.assert_not_called()
+
+    def test_not_while_claude_is_not_tracked(self):
+        self.controller.prefs["track"]["claude"] = False
+        self.look().assert_not_called()
+
+    def test_a_switch_is_told_and_shown(self):
+        self.look(switched=True, title="Switched to b", body="a: 5h 86%")
+        self.assertEqual(self.host.notify_calls[0][0].title, "Switched to b")
+        self.assertTrue(self.controller.refreshing)
+
+    def test_once_a_minute(self):
+        self.look().assert_called_once()
+        self.thread_cls.reset_mock()
+        self.look()
+        self.thread_cls.assert_not_called()
+
+    def test_a_refusal_to_turn_on_is_shown(self):
+        with mock.patch.object(tc.auto_switch, "is_on", return_value=False), \
+                mock.patch.object(tc.auto_switch, "set_on", return_value={
+                    "on": False, "error": "Update claude-swap first"}) as set_on:
+            self.controller.toggle_auto_switch()
+            self.run_last_worker()
+        self.host.drain()
+        set_on.assert_called_once_with(True)
+        self.assertIn("Update claude-swap first", self.controller.action_error)
+
+
 class TestOnSwitch(ControllerTestCase):
     def test_a_blocked_account_sets_action_error_and_never_flips(self):
         snap = _snapshot(_account(1, "dead@x.com", status="relogin_required"))

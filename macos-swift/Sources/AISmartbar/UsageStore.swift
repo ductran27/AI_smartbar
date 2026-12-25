@@ -30,6 +30,7 @@ final class UsageStore: ObservableObject {
     /// because it needs every snapshot, including the ones taken while the
     /// popover is closed and no view exists to observe them.
     let presence = PresenceStatus()
+    let autoSwitch = AutoSwitchStatus()
 
     /// Plan badges, owned here for the same reason: a new login is seen in a
     /// snapshot, and its badge must not wait for the slow timer.
@@ -146,6 +147,11 @@ final class UsageStore: ObservableObject {
         loginTimer.tolerance = 1
         self.loginTimer = loginTimer
         Task { @MainActor [weak self] in await self?.checkLogin() }
+        autoSwitch.onSwitched = { [weak self] in self?.refresh(force: true) }
+        autoSwitch.onError = { [weak self] in
+            self?.switchError = "Auto switch failed: \($0)"
+        }
+        autoSwitch.setEnabled(trackingEnabled)
         if trackingEnabled {
             rescheduleTimer(interval: baseInterval)
             refresh()
@@ -169,6 +175,7 @@ final class UsageStore: ObservableObject {
         guard enabled != trackingEnabled else { return }
         trackingEnabled = enabled
         presence.setEnabled(enabled)
+        autoSwitch.setEnabled(enabled)
         if enabled {
             rescheduleTimer(interval: baseInterval)
             Task { @MainActor in

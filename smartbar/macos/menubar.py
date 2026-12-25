@@ -60,7 +60,14 @@ import threading
 import rumps
 
 from smartbar import __version__, presence_client
-from smartbar.core import login_watch, model, paths, portable, presence
+from smartbar.core import (
+    auto_switch,
+    login_watch,
+    model,
+    paths,
+    portable,
+    presence,
+)
 from smartbar.core.tray_controller import TrayController
 
 CACHE_DIR = paths.cache_dir()
@@ -266,6 +273,13 @@ class SmartBarApp(rumps.App):
                 "Updating claude-swap…" if c.engine_updating else c.engine_notice,
                 callback=None if c.engine_updating
                 else lambda _sender: c.update_engine()))
+        auto = auto_switch.status()
+        if auto["available"] and c.tracker_enabled("claude"):
+            items.append(rumps.MenuItem(
+                f"⇄ Auto switch: {'On' if auto['on'] else 'Off'}",
+                callback=lambda _sender: c.toggle_auto_switch()))
+            if auto["text"]:
+                items.append(rumps.MenuItem(auto["text"]))
         items.append(rumps.MenuItem("⟳ Refresh now",
                                     callback=lambda _sender: c.refresh_now()))
         items.append(rumps.MenuItem("⚙ Open cswap TUI", callback=self._open_tui))

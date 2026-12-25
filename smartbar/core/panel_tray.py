@@ -20,7 +20,7 @@ import webbrowser
 from typing import Callable, NamedTuple
 
 from smartbar import __version__
-from smartbar.core import model, popover_layout, portable, tray_prefs
+from smartbar.core import auto_switch, model, popover_layout, portable, tray_prefs
 from smartbar.core import update as update_core
 from smartbar.core.tray_controller import TrayController
 
@@ -193,6 +193,13 @@ class PanelTray:
             rows.append(MenuRow(
                 f"◎ Status bar: {sel_label}",
                 self._on_cycle_status_provider))
+        auto = auto_switch.status()
+        if auto["available"] and c.tracker_enabled("claude"):
+            rows.append(MenuRow(
+                f"⇄ Auto switch: {'On' if auto['on'] else 'Off'}",
+                c.toggle_auto_switch))
+            if auto["text"]:
+                rows.append(MenuRow(auto["text"]))
         rows.append(MenuRow("⟳ Refresh now", c.refresh_now))
         # Asks the REMOTE whether a release exists, which otherwise only the
         # updater's 6-hourly timer does. Hidden when this device has opted

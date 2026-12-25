@@ -43,6 +43,7 @@ from smartbar import presence_client
 from smartbar.core import (
     account_removal,
     agy,
+    auto_switch,
     codex,
     cswap,
     engine,
@@ -217,6 +218,8 @@ class TrayController:
         self._others_epoch = 0
 
         self._left_behind = ""       # the login a switch was refused for
+        self._auto_running = False
+        self._auto_at = 0.0          # monotonic; the next look at the limits
         self.action_running = False  # a switch or a removal is under way
         self.shown_provider = "claude"  # whose usage the icon shows
         self.capture_error = ""      # why the current login is not stored
@@ -649,9 +652,46 @@ class TrayController:
                 log.info("a new Claude login was found; refetching")
                 self.host.schedule(login_watch.SETTLE_SECONDS,
                                    self._start_fetch)
+            self._watch_limits()
         except Exception:
             log.exception("login check failed")
         return True
+
+    # --- automatic switching ----------------------------------------------
+
+    def _watch_limits(self) -> None:
+        """Once a minute while it is on: switch before a limit is reached."""
+        if (self._auto_running or time.monotonic() < self._auto_at
+                or not self.tracker_enabled("claude")
+                or not auto_switch.is_on()):
+            return
+        self._auto_running = True
+        self._auto_at = time.monotonic() + auto_switch.EVERY_SECONDS
+
+        def run():
+            try:
+                told = auto_switch.run_once()
+                if told["title"]:
+                    self.host.call_on_ui_thread(
+                        self.host.notify, Alert(told["title"], told["body"]))
+                if told["switched"]:
+                    self._start_fetch()
+            except Exception:
+                log.exception("automatic switching failed")
+            finally:
+                self._auto_running = False
+        threading.Thread(target=run, daemon=True).start()
+
+    def toggle_auto_switch(self) -> None:
+        def run():
+            answer = auto_switch.set_on(not auto_switch.is_on())
+            if answer.get("error"):
+                self.host.call_on_ui_thread(
+                    self._set_action_error,
+                    f"Auto switch failed: {answer['error']}")
+            self._auto_at = 0.0
+            self.host.call_on_ui_thread(self.host.rebuild_menu)
+        threading.Thread(target=run, daemon=True).start()
 
     # --- switch / remove worker-thread tail -------------------------------
 

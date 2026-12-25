@@ -10,6 +10,7 @@ struct AppOptionsMenu: View {
     @EnvironmentObject private var openai: OpenAIStatus
     @EnvironmentObject private var agy: AgyStatus
     @EnvironmentObject private var warmup: WarmupStatus
+    @EnvironmentObject private var autoSwitch: AutoSwitchStatus
     @EnvironmentObject private var updates: UpdateStatus
     @Environment(\.colorScheme) private var colorScheme
 
@@ -57,6 +58,14 @@ struct AppOptionsMenu: View {
                     Label("Add account", systemImage: "person.badge.plus")
                 }
                 .disabled(store.switchInFlight)
+            }
+
+            if trackClaude && autoSwitch.available {
+                Toggle("Auto switch", isOn: Binding(
+                    get: { autoSwitch.on },
+                    set: { autoSwitch.setOn($0) }
+                ))
+                if !autoSwitch.text.isEmpty { Text(autoSwitch.text) }
             }
 
             Divider()
