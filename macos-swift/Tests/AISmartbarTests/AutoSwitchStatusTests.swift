@@ -44,6 +44,7 @@ final class AutoSwitchStatusTests: XCTestCase {
         auto.setEnabled(true)
         await wait { auto.available }
         XCTAssertFalse(auto.on)
+        XCTAssertNil(auto.activity)
         XCTAssertEqual(helper.actions, ["status"])
     }
 
@@ -61,6 +62,10 @@ final class AutoSwitchStatusTests: XCTestCase {
         XCTAssertEqual(told, ["Switched to b@x.com"])
         XCTAssertEqual(auto.text, "14:05 to b@x.com (5h 86%)")
         XCTAssertEqual(helper.actions, ["status", "once"])
+        // Macs slow down hidden apps, unless told otherwise.
+        XCTAssertNotNil(auto.activity)
+        auto.setEnabled(false)
+        XCTAssertNil(auto.activity)
     }
 
     func testTurnedOnFromATerminalItLooksToo() async {

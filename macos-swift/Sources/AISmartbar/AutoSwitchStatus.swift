@@ -5,7 +5,7 @@ import AppKit
 
 @MainActor
 final class AutoSwitchStatus: ObservableObject {
-    @Published private(set) var on = false
+    @Published private(set) var on = false { didSet { holdOffAppNap() } }
     /// False while claude-swap is too old to switch safely by itself.
     @Published private(set) var available = false
     /// The last switch, or what is wrong; "" when there is nothing to say.
@@ -23,7 +23,8 @@ final class AutoSwitchStatus: ObservableObject {
     private var wakeObserver: NSObjectProtocol?
     private var isLooking = false
     private var generation = 0
-    private var trackingEnabled = false
+    private var trackingEnabled = false { didSet { holdOffAppNap() } }
+    private(set) var activity: NSObjectProtocol?
 
     /// Called after a switch, to show the account now in use.
     var onSwitched: () -> Void = {}
@@ -48,6 +49,7 @@ final class AutoSwitchStatus: ObservableObject {
 
     deinit {
         timer?.invalidate()
+        if let activity { ProcessInfo.processInfo.endActivity(activity) }
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
         }
@@ -67,6 +69,20 @@ final class AutoSwitchStatus: ObservableObject {
         timer.tolerance = 5
         self.timer = timer
         run("status")
+    }
+
+    /// macOS slows the timers of an app nobody looks at, and that is when
+    /// this has to work. The Mac may still go to sleep.
+    private func holdOffAppNap() {
+        if on && trackingEnabled {
+            guard activity == nil else { return }
+            activity = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep,
+                reason: "Watching the limits of the Claude account in use")
+        } else if let activity {
+            ProcessInfo.processInfo.endActivity(activity)
+            self.activity = nil
+        }
     }
 
     func refresh() { run("status") }
